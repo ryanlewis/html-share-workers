@@ -398,11 +398,12 @@ describe('config parsing', () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       // Values no other test uses, so nothing has cached them yet.
-      const overrides = { IP_GATES: '{"acme":["once"]}', REDIRECTS: '{"/once//":"/x/"}' };
+      const overrides = { IP_GATES: '{"acme":["once"]}', REDIRECTS: '{"/once//":"/x/"}', REWRITES: '{"/once//":"/x/"}' };
       for (let i = 0; i < 3; i++) await fetchPath('/deck/', {}, overrides);
       const messages = log.mock.calls.map((call) => String(call[0]));
       expect(messages.filter((m) => m.startsWith('IP_GATES'))).toHaveLength(1);
       expect(messages.filter((m) => m.startsWith('REDIRECTS'))).toHaveLength(1);
+      expect(messages.filter((m) => m.startsWith('REWRITES'))).toHaveLength(1);
     } finally {
       log.mockRestore();
     }
