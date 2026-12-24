@@ -73,6 +73,11 @@ describe('parseGates', () => {
       ['acme', 'example'],
       'gate "acme" has a bad entry: "x"; gate "acme" has a bad entry: 5',
     ],
+    [
+      '{"acme":["192.0.2.0::/24"],"example":["198.51.100.0/24"]}',
+      ['acme', 'example'],
+      'gate "acme" has a bad entry: "192.0.2.0::/24"',
+    ],
   ])('closes every gate, keeps the valid names and logs each problem in one line for %s', (text, names, problems) => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const gates = parseGates(text);
