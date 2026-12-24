@@ -17,9 +17,9 @@
 
 export type Visibility = 'public' | 'secured' | 'gated';
 
-export const VISIBILITIES: readonly Visibility[] = ['public', 'secured', 'gated'];
+const VISIBILITIES: readonly Visibility[] = ['public', 'secured', 'gated'];
 
-export function isVisibility(value: string): value is Visibility {
+function isVisibility(value: string): value is Visibility {
   return (VISIBILITIES as readonly string[]).includes(value);
 }
 
@@ -44,7 +44,7 @@ const SECURED_PREFIX = '_/';
 const GATED_PREFIX = 'gated/';
 
 /** R2 key prefix of a scope. Public artifacts sit at the bucket root. */
-export function scopeKeyPrefix(scope: Scope): string {
+function scopeKeyPrefix(scope: Scope): string {
   if (scope.visibility === 'secured') return SECURED_PREFIX;
   if (scope.visibility === 'gated') return `${GATED_PREFIX}${scope.gate}/`;
   return '';
@@ -75,11 +75,11 @@ export const RESERVED_PUBLIC_SLUGS: ReadonlySet<string> = new Set([
 /** Names a gate may not have: the reserved public slugs and the API's scope words. */
 export const RESERVED_GATE_NAMES: ReadonlySet<string> = new Set([...RESERVED_PUBLIC_SLUGS, 'public', 'secured']);
 
-export const MAX_SLUG_LENGTH = 200;
+const MAX_SLUG_LENGTH = 200;
 /** R2 rejects keys longer than 1024 bytes. */
-export const MAX_KEY_BYTES = 1024;
+const MAX_KEY_BYTES = 1024;
 /** Keeps customMetadata well under R2's 2 KB limit. */
-export const MAX_TITLE_LENGTH = 200;
+const MAX_TITLE_LENGTH = 200;
 
 const SEGMENT = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -328,12 +328,10 @@ const INDEX_SUFFIX = `/${DEFAULT_PAGE}`;
  * and sub-folder pages are skipped. Gated artifacts are listed whether or
  * not their gate is still configured.
  *
- * With a scope, only that scope is listed, and slugPrefix narrows it to
- * slugs starting with that text (e.g. "pr/" for a gate). Without one, every
- * scope is listed and slugPrefix is ignored.
+ * With a scope, only that scope is listed. Without one, every scope is.
  */
-export async function listArtifacts(bucket: R2Bucket, scope?: Scope, slugPrefix = ''): Promise<ArtifactSummary[]> {
-  const prefix = scope ? scopeKeyPrefix(scope) + slugPrefix : '';
+export async function listArtifacts(bucket: R2Bucket, scope?: Scope): Promise<ArtifactSummary[]> {
+  const prefix = scope ? scopeKeyPrefix(scope) : '';
   const found: ArtifactSummary[] = [];
   let cursor: string | undefined;
   do {
@@ -343,8 +341,6 @@ export async function listArtifacts(bucket: R2Bucket, scope?: Scope, slugPrefix 
       const { scope: keyScope, rest } = classifyKey(object.key);
       if (scope && !sameScope(keyScope, scope)) continue;
       const slug = rest.slice(0, -INDEX_SUFFIX.length);
-      // "pr/" also matches gated/<gate>/pr/index.html, whose slug is "pr".
-      if (scope && !slug.startsWith(slugPrefix)) continue;
       if (!validateSlug(keyScope, slug).ok) continue;
       const meta = parseCustomMetadata(object.customMetadata);
       if (!meta || !sameScope(metaScope(meta), keyScope)) continue;

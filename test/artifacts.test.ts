@@ -297,17 +297,14 @@ describe('R2 helpers', () => {
     expect(alpha).toMatchObject({ key: 'alpha/index.html', size: 1, meta: { listed: true } });
   });
 
-  it('lists by visibility and slug prefix', async () => {
+  it('lists by scope', async () => {
     await seed();
-    const slugs = async (scope: Scope, prefix?: string) =>
-      (await listArtifacts(env.BUCKET, scope, prefix)).map((a) => a.slug);
+    const slugs = async (scope: Scope) => (await listArtifacts(env.BUCKET, scope)).map((a) => a.slug);
     expect(await slugs(PUBLIC)).toEqual(['alpha']);
     expect(await slugs(SECURED)).toEqual(['beta']);
     expect(await slugs(ACME)).toEqual(['gamma', 'pr', 'pr/some-repo/123']);
-    expect(await slugs(ACME, 'pr/')).toEqual(['pr/some-repo/123']);
     expect(await slugs(EXAMPLE)).toEqual(['delta']);
     expect(await slugs(gatedScope('other'))).toEqual([]);
-    expect(await slugs(PUBLIC, 'al')).toEqual(['alpha']);
   });
 
   it('follows pagination', async () => {

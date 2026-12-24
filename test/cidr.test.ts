@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ipAllowed, parseAddress, parseAllowlist, parseCidr } from '../src/lib/cidr';
+import { type Cidr, ipAllowed, parseAddress, parseCidr } from '../src/lib/cidr';
 
 describe('parseAddress', () => {
   it.each(['192.0.2.1', '0.0.0.0', '255.255.255.255'])('parses IPv4 %s', (ip) => {
@@ -62,7 +62,8 @@ describe('parseCidr', () => {
 });
 
 describe('ipAllowed', () => {
-  const list = parseAllowlist('192.0.2.0/24, 198.51.100.7/32\n2001:db8::/32\n2001:db8:ffff::/64');
+  const ranges = (...texts: string[]): Cidr[] => texts.map((text) => parseCidr(text)!);
+  const list = ranges('192.0.2.0/24', '198.51.100.7/32', '2001:db8::/32', '2001:db8:ffff::/64');
 
   it.each(['192.0.2.0', '192.0.2.1', '192.0.2.255', '198.51.100.7', '::ffff:192.0.2.9'])('allows IPv4 %s', (ip) => {
     expect(ipAllowed(ip, list)).toBe(true);
@@ -85,30 +86,22 @@ describe('ipAllowed', () => {
 
   it('does not match an IPv4 address against an IPv6 range of the same bits', () => {
     // 192.0.2.1 as a 32-bit value would sit inside ::/96 if families mixed.
-    expect(ipAllowed('192.0.2.1', parseAllowlist('::/96'))).toBe(false);
+    expect(ipAllowed('192.0.2.1', ranges('::/96'))).toBe(false);
   });
 
   it('matches IPv4 against an IPv4-mapped IPv6 range', () => {
-    expect(ipAllowed('192.0.2.1', parseAllowlist('::ffff:192.0.2.0/120'))).toBe(true);
-    expect(ipAllowed('192.0.3.1', parseAllowlist('::ffff:192.0.2.0/120'))).toBe(false);
+    expect(ipAllowed('192.0.2.1', ranges('::ffff:192.0.2.0/120'))).toBe(true);
+    expect(ipAllowed('192.0.3.1', ranges('::ffff:192.0.2.0/120'))).toBe(false);
   });
 
   it('allows everything only with an explicit /0', () => {
-    expect(ipAllowed('203.0.113.1', parseAllowlist('0.0.0.0/0'))).toBe(true);
-    expect(ipAllowed('2001:db8::1', parseAllowlist('0.0.0.0/0'))).toBe(false);
-    expect(ipAllowed('2001:db8::1', parseAllowlist('::/0'))).toBe(true);
+    expect(ipAllowed('203.0.113.1', ranges('0.0.0.0/0'))).toBe(true);
+    expect(ipAllowed('2001:db8::1', ranges('0.0.0.0/0'))).toBe(false);
+    expect(ipAllowed('2001:db8::1', ranges('::/0'))).toBe(true);
   });
 
   it('denies malformed addresses and empty lists', () => {
     expect(ipAllowed('not-an-ip', list)).toBe(false);
     expect(ipAllowed('192.0.2.1', [])).toBe(false);
-    expect(ipAllowed('192.0.2.1', parseAllowlist(''))).toBe(false);
-    expect(ipAllowed('192.0.2.1', parseAllowlist(undefined))).toBe(false);
-  });
-
-  it('drops malformed entries without dropping the rest', () => {
-    const mixed = parseAllowlist('garbage, 192.0.2.0/99, 198.51.100.0/24');
-    expect(mixed).toHaveLength(1);
-    expect(ipAllowed('198.51.100.1', mixed)).toBe(true);
   });
 });

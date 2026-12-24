@@ -123,19 +123,6 @@ export function parseCidr(text: string): Cidr | null {
 }
 
 /**
- * Parses an allowlist of CIDRs separated by commas, newlines or other
- * whitespace. Malformed entries are dropped, so they allow nothing.
- */
-export function parseAllowlist(text: string | undefined): Cidr[] {
-  if (!text) return [];
-  return text
-    .split(/[\s,]+/)
-    .filter((entry) => entry !== '')
-    .map(parseCidr)
-    .filter((cidr): cidr is Cidr => cidr !== null);
-}
-
-/**
  * The network a client is counted as for rate limiting: an IPv4 address as
  * itself, an IPv6 address as its /64, because one IPv6 client usually holds
  * a whole /64 and could otherwise rotate addresses. Null when malformed.
