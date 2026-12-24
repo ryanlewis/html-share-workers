@@ -358,7 +358,7 @@ describe('rewrites', () => {
   });
 
   it('ignores a target that reaches a secured page through dot segments', async () => {
-    await putArtifactIndex(env.BUCKET, 'plan', '<p>plan</p>', meta('secured', { pwhash: await hashPassword(PASSWORD) }));
+    await putArtifactIndex(env.BUCKET, 'plan', '<p>plan</p>', meta('secured', { pwhash: await hashPassword(PASSWORD, 1) }));
     expect((await fetchPath('/talk/', {}, { REWRITES: '{"/talk/":"/a/../_/plan/"}' })).status).toBe(404);
   });
 
