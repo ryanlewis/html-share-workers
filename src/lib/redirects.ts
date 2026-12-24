@@ -3,6 +3,7 @@
  * starting with "/" is an exact path; any other key is a top-level slug,
  * which keeps its sub-path when redirected.
  */
+import { configEntries } from './config';
 import { memoByText } from './memo';
 
 export interface Redirects {
@@ -88,18 +89,22 @@ function isAbsoluteTarget(target: string): boolean {
 }
 
 /**
- * The decoded path of a target, with dot segments resolved and without
- * trailing slashes, or null for a URL with a host or a path that serving would
- * not match (a segment that does not decode, or decodes to contain "/").
+ * The decoded path without trailing slashes, or null for one that serving
+ * would not match: a segment does not decode, or decodes to contain "/".
  */
-export function targetPath(target: string): string | null {
-  if (!target.startsWith('/')) return null;
+export function decodedPath(path: string): string | null {
   try {
-    const segments = new URL(target, NO_HOST).pathname.split('/').map(decodeURIComponent);
+    const segments = path.split('/').map(decodeURIComponent);
     return segments.some((segment) => segment.includes('/')) ? null : trimSlashes(segments.join('/'));
   } catch {
     return null;
   }
+}
+
+/** decodedPath of a target, with dot segments resolved. Null for a URL with a host. */
+export function targetPath(target: string): string | null {
+  if (!target.startsWith('/') || !URL.canParse(target, NO_HOST)) return null;
+  return decodedPath(new URL(target, NO_HOST).pathname);
 }
 
 /** Exact keys whose redirects form a loop through other exact keys (A -> B -> A). */
@@ -117,6 +122,39 @@ function exactKeysInLoops(exact: ReadonlyMap<string, string>): Set<string> {
   return inLoop;
 }
 
+/** The path an exact key matches, or null if it does not percent-decode. Unlike decodedPath, it may have an encoded "/". */
+function exactKeyPath(key: string): string | null {
+  try {
+    return trimSlashes(decodeURIComponent(key));
+  } catch {
+    return null;
+  }
+}
+
+const NOT_ABSOLUTE = 'has a target that is not "/..." or a full URL';
+
+function exactKeyProblem(key: string, path: string | null, target: string): string | null {
+  if (path === null) return 'does not percent-decode';
+  if (path === '') return 'cannot be redirected';
+  if (key.endsWith('//')) return 'ends in more than one slash';
+  if (pointsAt(target, `${NO_HOST}${path}/`, path)) return 'redirects to itself';
+  return isAbsoluteTarget(target) ? null : NOT_ABSOLUTE;
+}
+
+function slugKeyProblem(key: string, target: string): string | null {
+  if (key.includes('/')) return 'is a slug key with a "/"';
+  if (!isAbsoluteTarget(target)) return NOT_ABSOLUTE;
+  return pointsInsideSlug(target, NO_HOST, key) ? 'redirects to itself' : null;
+}
+
+/** Why an entry is dropped (the first reason that applies), or null to keep it. path is null for a slug key. */
+function entryProblem(key: string, path: string | null, target: unknown): string | null {
+  if (typeof target !== 'string' || target === '') return 'has no target';
+  // A Location cannot carry a newline, and browsers drop a tab: "/<tab>/host" is another host.
+  if (/[\u0000-\u001f\u007f]/.test(target)) return 'has a control character in its target';
+  return key.startsWith('/') ? exactKeyProblem(key, path, target) : slugKeyProblem(key, target);
+}
+
 /**
  * Parses REDIRECTS. Unset, invalid JSON or a non-object gives no redirects.
  * Entries are dropped when the target is not a non-empty string, has a
@@ -127,47 +165,21 @@ function exactKeysInLoops(exact: ReadonlyMap<string, string>): Set<string> {
  * Problems are logged.
  */
 export function parseRedirects(text: string | undefined): Redirects {
-  if (!text || text.trim() === '') return NONE;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    console.error('REDIRECTS is not valid JSON; ignoring it');
-    return NONE;
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    console.error('REDIRECTS is not a JSON object; ignoring it');
-    return NONE;
-  }
+  const entries = configEntries('REDIRECTS', text, 'ignoring it');
+  if (!entries) return NONE;
   const exact = new Map<string, string>();
   const slugs = new Map<string, string>();
   const errors: string[] = [];
   // The original key of each exact path, for log messages.
   const exactKeys = new Map<string, string>();
-  for (const [key, target] of Object.entries(parsed)) {
-    const isExact = key.startsWith('/');
-    let path: string | null = `/${key}`;
-    if (isExact) {
-      try {
-        path = trimSlashes(decodeURIComponent(key));
-      } catch {
-        path = null;
-      }
-    }
-    if (typeof target !== 'string' || target === '') errors.push(`"${key}" has no target`);
-    // A Location cannot carry a newline, and browsers drop a tab: "/<tab>/host" is another host.
-    else if (/[\u0000-\u001f\u007f]/.test(target)) errors.push(`"${key}" has a control character in its target`);
-    else if (!isExact && key.includes('/')) errors.push(`"${key}" is a slug key with a "/"`);
-    else if (path === null) errors.push(`"${key}" does not percent-decode`);
-    else if (isExact && path === '') errors.push(`"${key}" cannot be redirected`);
-    else if (/\/\/$/.test(key)) errors.push(`"${key}" ends in more than one slash`);
-    else if (isExact && pointsAt(target, `${NO_HOST}${path}/`, path)) errors.push(`"${key}" redirects to itself`);
-    else if (!isAbsoluteTarget(target)) errors.push(`"${key}" has a target that is not "/..." or a full URL`);
-    else if (!isExact && pointsInsideSlug(target, NO_HOST, key)) errors.push(`"${key}" redirects to itself`);
-    else if (isExact) {
-      exact.set(path, target);
+  for (const [key, target] of entries) {
+    const path = key.startsWith('/') ? exactKeyPath(key) : null;
+    const problem = entryProblem(key, path, target);
+    if (problem !== null) errors.push(`"${key}" ${problem}`);
+    else if (path !== null) {
+      exact.set(path, target as string);
       exactKeys.set(path, key);
-    } else slugs.set(key, target);
+    } else slugs.set(key, target as string);
   }
   for (const path of exactKeysInLoops(exact)) {
     exact.delete(path);
