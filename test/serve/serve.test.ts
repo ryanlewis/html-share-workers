@@ -103,6 +103,17 @@ describe('public artifacts', () => {
     expect((await fetchPath('/deck/data.bin')).headers.get('Content-Type')).toBe('application/x-custom');
   });
 
+  it.each([
+    ['app.mjs', 'application/x-custom', 'application/x-custom'],
+    ['data.raw', undefined, 'application/octet-stream'],
+    ['x.constructor', undefined, 'application/octet-stream'],
+  ])('serves %s stored with type %s as %s', async (name, contentType, served) => {
+    await env.BUCKET.put(`deck/${name}`, 'x', { httpMetadata: { contentType } });
+    const res = await fetchPath(`/deck/${name}`);
+    expect(res.headers.get('Content-Type')).toBe(served);
+    await res.body?.cancel();
+  });
+
   it('answers If-None-Match with 304', async () => {
     const first = await fetchPath('/deck/app.js');
     const etag = first.headers.get('ETag');

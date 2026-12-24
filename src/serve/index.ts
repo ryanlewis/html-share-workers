@@ -12,6 +12,7 @@ import {
   validateSlug,
 } from '../lib/artifacts';
 import { clientNetwork, ipAllowed } from '../lib/cidr';
+import { typeFromExtension } from '../lib/content-type';
 import { type Gates, gatesFor } from '../lib/gates';
 import type { LoginAttempt, LoginLimiter } from '../lib/login-limiter';
 import { verifyPassword } from '../lib/password';
@@ -31,43 +32,6 @@ const CACHE_PUBLIC = 'public, max-age=300';
 const CACHE_INDEX = 'public, max-age=60';
 const CACHE_PRIVATE = 'private, no-store';
 const CACHE_NONE = 'no-store';
-
-const CONTENT_TYPES: Record<string, string> = {
-  html: 'text/html; charset=utf-8',
-  htm: 'text/html; charset=utf-8',
-  css: 'text/css; charset=utf-8',
-  js: 'text/javascript; charset=utf-8',
-  mjs: 'text/javascript; charset=utf-8',
-  json: 'application/json',
-  map: 'application/json',
-  txt: 'text/plain; charset=utf-8',
-  md: 'text/markdown; charset=utf-8',
-  csv: 'text/csv; charset=utf-8',
-  xml: 'application/xml',
-  svg: 'image/svg+xml',
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  webp: 'image/webp',
-  avif: 'image/avif',
-  ico: 'image/x-icon',
-  pdf: 'application/pdf',
-  woff: 'font/woff',
-  woff2: 'font/woff2',
-  ttf: 'font/ttf',
-  otf: 'font/otf',
-  mp4: 'video/mp4',
-  webm: 'video/webm',
-  mp3: 'audio/mpeg',
-  wasm: 'application/wasm',
-};
-
-function contentTypeFor(key: string, stored: string | undefined): string {
-  if (stored) return stored;
-  const ext = /\.([a-z0-9]+)$/i.exec(key)?.[1]?.toLowerCase();
-  return (ext && CONTENT_TYPES[ext]) || 'application/octet-stream';
-}
 
 function isHtml(contentType: string | null): boolean {
   return contentType !== null && /^text\/html\b/i.test(contentType);
@@ -189,7 +153,7 @@ async function serveObject(
     return notFound();
   }
 
-  const contentType = contentTypeFor(key, object.httpMetadata?.contentType);
+  const contentType = object.httpMetadata?.contentType || typeFromExtension(key) || 'application/octet-stream';
   const etag = responseEtag(object.httpEtag, isHtml(contentType) ? c.env.ANALYTICS_SNIPPET : undefined);
   const headers = new Headers({
     'Content-Type': contentType,
