@@ -758,25 +758,24 @@ describe('login rate limit', () => {
 });
 
 describe('login body limit', () => {
-  // The longest password that fits in 128 KiB of request headers. Each "%" is
-  // three bytes in the form.
-  const LONGEST = '%'.repeat(128 * 1024);
-  const CHUNK = new TextEncoder().encode('a'.repeat(64 * 1024));
-  const CHUNKS = 160;
+  // An oversized body: a login with the right password, then 10 MB of padding.
+  const START = new TextEncoder().encode(`${new URLSearchParams({ password: PASSWORD })}&pad=`);
+  const PADDING = new TextEncoder().encode('a'.repeat(64 * 1024));
+  const PADDING_CHUNKS = 160;
+  const SIZE = START.length + PADDING_CHUNKS * PADDING.length;
 
   beforeEach(async () => {
     await putArtifactIndex(env.BUCKET, 'deck', '<p>secret deck</p>', meta('secured', { pwhash: await hashPassword(PASSWORD, 1) }));
   });
 
-  /** A login with the right password, then 10 MB of padding. `chunks` counts how much of it was read. */
+  /** Posts the oversized body. `read.chunks` counts how much of it was read. */
   function oversized(headers: Record<string, string>, slug = 'deck', overrides: Partial<Env> = {}) {
     const read = { chunks: 0 };
-    const start = new TextEncoder().encode(`${new URLSearchParams({ password: PASSWORD })}&pad=`);
     const body = new ReadableStream<Uint8Array>(
       {
         pull(controller) {
-          controller.enqueue(read.chunks === 0 ? start : CHUNK);
-          if (++read.chunks > CHUNKS) controller.close();
+          controller.enqueue(read.chunks === 0 ? START : PADDING);
+          if (++read.chunks > PADDING_CHUNKS) controller.close();
         },
       },
       { highWaterMark: 0 },
@@ -794,10 +793,8 @@ describe('login body limit', () => {
     return { res, read };
   }
 
-  const size = String(new URLSearchParams({ password: PASSWORD }).toString().length + '&pad='.length + CHUNKS * CHUNK.length);
-
   it.each([
-    ['with Content-Length', { 'Content-Length': size }, 0],
+    ['with Content-Length', { 'Content-Length': String(SIZE) }, 0],
     ['chunked', {}, 8],
     ['with a small Content-Length beside Transfer-Encoding', { 'Content-Length': '10', 'Transfer-Encoding': 'chunked' }, 8],
   ])('refuses an oversized body %s, without reading it all or checking the password', async (_kind, headers, mostChunks) => {
@@ -829,8 +826,10 @@ describe('login body limit', () => {
   });
 
   it('accepts the longest password an upload can set', async () => {
-    await putArtifactIndex(env.BUCKET, 'deck', '<p>secret deck</p>', meta('secured', { pwhash: await hashPassword(LONGEST, 1) }));
-    const form = new URLSearchParams({ password: LONGEST }).toString();
+    // Fills 128 KiB of request headers. Each "%" is three bytes in the form.
+    const longest = '%'.repeat(128 * 1024);
+    await putArtifactIndex(env.BUCKET, 'deck', '<p>secret deck</p>', meta('secured', { pwhash: await hashPassword(longest, 1) }));
+    const form = new URLSearchParams({ password: longest }).toString();
     const kinds: Record<string, string>[] = [{ 'Content-Length': String(form.length) }, { 'Transfer-Encoding': 'chunked' }];
     for (const headers of kinds) {
       const res = await fetchPath('/_/deck/', {
