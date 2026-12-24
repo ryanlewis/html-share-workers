@@ -311,10 +311,19 @@ describe('R2 helpers', () => {
   });
 
   it('follows pagination', async () => {
-    for (let i = 0; i < 1005; i++) {
+    for (let i = 0; i < 5; i++) {
       await env.BUCKET.put(`many/f${i}.txt`, '');
     }
     await putArtifactIndex(env.BUCKET, 'zz-last', 'z', meta());
-    expect((await listArtifacts(env.BUCKET, PUBLIC)).map((a) => a.slug)).toEqual(['zz-last']);
+    // Real R2 with a tiny page size, so a few objects span several pages.
+    let pages = 0;
+    const bucket = {
+      list: (options?: R2ListOptions) => {
+        pages++;
+        return env.BUCKET.list({ ...options, limit: 2 });
+      },
+    } as unknown as R2Bucket;
+    expect((await listArtifacts(bucket, PUBLIC)).map((a) => a.slug)).toEqual(['zz-last']);
+    expect(pages).toBeGreaterThan(1);
   });
 });
