@@ -195,6 +195,44 @@ async function withSlugLock<T>(bucket: R2Bucket, scope: Scope, slug: string, fn:
   }
 }
 
+/** What an upload asks for. undefined means not set: a replace keeps the old value. */
+interface UploadSettings {
+  /** An empty title clears it. */
+  title: string | undefined;
+  listed: boolean | undefined;
+  password: string | undefined;
+  /** Never set together with a password. */
+  regenerate: boolean;
+  overwrite: boolean;
+}
+
+/** A flag that is false when not set. An empty value is refused rather than read as true. */
+function parseStrictFlag(value: string | undefined, name: string): boolean {
+  if (value === '') throw new ApiError(400, `${name} must be true or false`);
+  return parseFlag(value, name) ?? false;
+}
+
+function readSettings(c: Context<ApiEnv>, scope: Scope): UploadSettings {
+  const title = setting(c, 'title', 'X-Share-Title');
+  const listed = parseFlag(setting(c, 'listed', 'X-Share-Listed'), 'listed');
+  // Strict: this one invalidates links.
+  const regenerate = parseStrictFlag(setting(c, 'regenerate', 'X-Share-Password-Regenerate'), 'regenerate');
+  const password = c.req.header('X-Share-Password');
+  if (password !== undefined && scope.visibility !== 'secured') {
+    throw new ApiError(400, 'X-Share-Password is only for secured artifacts');
+  }
+  if (password === '') throw new ApiError(400, 'X-Share-Password is empty');
+  if (regenerate && scope.visibility !== 'secured') {
+    throw new ApiError(400, 'regenerate is only for secured artifacts');
+  }
+  if (regenerate && password !== undefined) {
+    throw new ApiError(400, 'regenerate and X-Share-Password cannot be combined');
+  }
+  // Strict: this one replaces an artifact.
+  const overwrite = parseStrictFlag(setting(c, 'overwrite', 'X-Share-Overwrite'), 'overwrite');
+  return { title, listed, password, regenerate, overwrite };
+}
+
 async function readUpload(c: Context<ApiEnv>, scope: Scope, slug: string): Promise<ParsedUpload> {
   const type = (c.req.header('Content-Type') ?? '').split(';')[0]!.trim().toLowerCase();
   if (type === 'text/html') {
@@ -214,6 +252,61 @@ async function readUpload(c: Context<ApiEnv>, scope: Scope, slug: string): Promi
     return parsed.upload;
   }
   throw new ApiError(415, 'Content-Type must be text/html or multipart/form-data');
+}
+
+/**
+ * The password hash to store, and what the response reports about the
+ * password: a generated one, or that the old one still works.
+ */
+async function choosePassword(
+  scope: Scope,
+  settings: UploadSettings,
+  existing: ArtifactMeta | null,
+): Promise<{ pwhash?: string; reported?: { password: string } | { passwordUnchanged: true } }> {
+  if (scope.visibility !== 'secured') return {};
+  if (settings.password !== undefined) return { pwhash: await hashPassword(settings.password) };
+  // A secured replace keeps the old hash (and so the old cookies and the
+  // shared password) unless a password is given or a new one is asked for.
+  if (existing?.pwhash !== undefined && !settings.regenerate) {
+    return { pwhash: existing.pwhash, reported: { passwordUnchanged: true } };
+  }
+  const password = generatePassword();
+  return { pwhash: await hashPassword(password), reported: { password } };
+}
+
+/** The metadata of a new artifact, or of a replaced one, which keeps what the request does not set. */
+function buildMeta(
+  scope: Scope,
+  settings: UploadSettings,
+  existing: ArtifactMeta | null,
+  machine: string,
+  pwhash: string | undefined,
+): ArtifactMeta {
+  const now = new Date().toISOString();
+  const title = settings.title === undefined ? existing?.title : settings.title || undefined;
+  return {
+    ...scopeFields(scope),
+    created: existing?.created ?? now,
+    updated: now,
+    listed: settings.listed ?? existing?.listed ?? false,
+    uploadedBy: machine,
+    ...(title !== undefined && { title }),
+    ...(pwhash !== undefined && { pwhash }),
+  };
+}
+
+/** Writes the upload's files, then deletes the oldKeys it does not have. */
+async function writeUpload(bucket: R2Bucket, slug: string, upload: ParsedUpload, meta: ArtifactMeta, oldKeys: string[]): Promise<void> {
+  for (const asset of upload.assets) {
+    await bucket.put(asset.key, asset.body, { httpMetadata: { contentType: asset.contentType } });
+  }
+  // index.html last: a new artifact only counts as existing once it is complete.
+  const indexKey = (await putArtifactIndex(bucket, slug, upload.index, meta)).key;
+  // Then remove the old files the new upload does not have, so stale
+  // siblings do not linger. Doing this last means a failed upload leaves
+  // the old artifact in place rather than nothing.
+  const written = new Set([indexKey, ...upload.assets.map((a) => a.key)]);
+  await deleteKeys(bucket, oldKeys.filter((key) => !written.has(key)));
 }
 
 api.use('*', bearerAuth);
@@ -252,30 +345,7 @@ api.put(
   async (c) => {
     const { scope, slug } = target(c, true);
     const bucket = c.env.BUCKET;
-
-    // undefined = not set: a replace keeps the old value. An empty title clears it.
-    const givenTitle = setting(c, 'title', 'X-Share-Title');
-    const givenListed = parseFlag(setting(c, 'listed', 'X-Share-Listed'), 'listed');
-    const givenRegenerate = setting(c, 'regenerate', 'X-Share-Password-Regenerate');
-    // An empty value is refused rather than read as true: this one invalidates links.
-    if (givenRegenerate === '') throw new ApiError(400, 'regenerate must be true or false');
-    const regenerate = parseFlag(givenRegenerate, 'regenerate') ?? false;
-    const givenPassword = c.req.header('X-Share-Password');
-    if (givenPassword !== undefined && scope.visibility !== 'secured') {
-      throw new ApiError(400, 'X-Share-Password is only for secured artifacts');
-    }
-    if (givenPassword === '') throw new ApiError(400, 'X-Share-Password is empty');
-    if (regenerate && scope.visibility !== 'secured') {
-      throw new ApiError(400, 'regenerate is only for secured artifacts');
-    }
-    if (regenerate && givenPassword !== undefined) {
-      throw new ApiError(400, 'regenerate and X-Share-Password cannot be combined');
-    }
-
-    const givenOverwrite = setting(c, 'overwrite', 'X-Share-Overwrite');
-    // Refused when empty, like regenerate: this one replaces an artifact.
-    if (givenOverwrite === '') throw new ApiError(400, 'overwrite must be true or false');
-    const overwrite = parseFlag(givenOverwrite, 'overwrite') ?? false;
+    const settings = readSettings(c, scope);
     // The body is read before taking the lock, so a slow client does not hold it.
     const upload = await readUpload(c, scope, slug);
 
@@ -283,49 +353,18 @@ api.put(
       const before = await scanArtifact(bucket, scope, slug);
       await checkNesting(bucket, scope, slug, before.nested);
       const existing = await readArtifactMeta(bucket, scope, slug);
-      if (existing && !overwrite) {
+      if (existing && !settings.overwrite) {
         throw new ApiError(409, `"${slug}" already exists (set overwrite=true to replace it)`);
       }
-      const now = new Date().toISOString();
-      // A secured replace keeps the old hash (and so the old cookies and the
-      // shared password) unless a password is given or a new one is asked for.
-      const keepHash = scope.visibility === 'secured' && existing?.pwhash !== undefined && givenPassword === undefined && !regenerate;
-      const password = scope.visibility === 'secured' && !keepHash ? (givenPassword ?? generatePassword()) : undefined;
-      const pwhash = keepHash ? existing.pwhash : password !== undefined ? await hashPassword(password) : undefined;
-      const title = givenTitle === undefined ? existing?.title : givenTitle || undefined;
-      const meta: ArtifactMeta = {
-        ...scopeFields(scope),
-        created: existing?.created ?? now,
-        updated: now,
-        listed: givenListed ?? existing?.listed ?? false,
-        uploadedBy: c.get('machine'),
-        ...(title !== undefined && { title }),
-        ...(pwhash !== undefined && { pwhash }),
-      };
-
+      const { pwhash, reported } = await choosePassword(scope, settings, existing);
+      const meta = buildMeta(scope, settings, existing, c.get('machine'), pwhash);
       const check = validateMeta(meta);
       if (!check.ok) throw new ApiError(400, check.error);
 
-      for (const asset of upload.assets) {
-        await bucket.put(asset.key, asset.body, { httpMetadata: { contentType: asset.contentType } });
-      }
-      // index.html last: a new artifact only counts as existing once it is complete.
-      const indexKey = (await putArtifactIndex(bucket, slug, upload.index, meta)).key;
-      // Then remove the old files the new upload does not have, so stale
-      // siblings do not linger. Doing this last means a failed upload leaves
-      // the old artifact in place rather than nothing.
-      const written = new Set([indexKey, ...upload.assets.map((a) => a.key)]);
-      await deleteKeys(bucket, before.keys.filter((key) => !written.has(key)));
+      await writeUpload(bucket, slug, upload, meta, before.keys);
 
       c.header('Cache-Control', 'no-store');
-      return c.json(
-        {
-          ...describe(scope, slug, meta),
-          ...(password !== undefined && givenPassword === undefined && { password }),
-          ...(keepHash && { passwordUnchanged: true }),
-        },
-        existing ? 200 : 201,
-      );
+      return c.json({ ...describe(scope, slug, meta), ...reported }, existing ? 200 : 201);
     });
   },
 );
