@@ -809,6 +809,35 @@ describe('GET, list and DELETE', () => {
     expect(await keys()).toEqual(['gated/acme/pr/inner/asset.js', 'gated/acme/pr/inner/index.html']);
   });
 
+  it.each(['assets', 'assets/deep'])('does not delete the sub-folder %s of an enclosing artifact', async (folder) => {
+    await putForm('/artifacts/acme/pr/smoke', { 'index.html': HTML, 'assets/app.js': 'js', 'assets/deep/a.css': 'css' });
+    const before = await keys();
+
+    const res = await call(`/artifacts/acme/pr/smoke/${folder}`, { method: 'DELETE' });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: 'artifact not found' });
+    expect(await keys()).toEqual(before);
+  });
+
+  it('deletes the leftovers of a failed gated upload that no artifact encloses', async () => {
+    await env.BUCKET.put('gated/acme/pr/half/assets/app.js', 'js');
+    const res = await call('/artifacts/acme/pr/half', { method: 'DELETE' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ deleted: true, objects: 1 });
+    expect(await keys()).toEqual([]);
+  });
+
+  it('deletes a real artifact nested inside another, and only that one', async () => {
+    // Uploads refuse nesting, so write the inner one straight to the bucket.
+    await putForm('/artifacts/acme/pr', { 'index.html': HTML, 'app.js': 'js' });
+    const before = await keys();
+    const now = new Date().toISOString();
+    await putArtifactIndex(env.BUCKET, 'pr/inner', HTML, { visibility: 'gated', gate: 'acme', created: now, updated: now, listed: false });
+
+    expect((await call('/artifacts/acme/pr/inner', { method: 'DELETE' })).status).toBe(200);
+    expect(await keys()).toEqual(before);
+  });
+
   it('deletes within one gate only', async () => {
     await putHtml('/artifacts/acme/same');
     await putHtml('/artifacts/example/same');
