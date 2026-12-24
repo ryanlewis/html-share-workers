@@ -117,11 +117,12 @@ function exactKeysInLoops(exact: ReadonlyMap<string, string>): Set<string> {
 
 /**
  * Parses REDIRECTS. Unset, invalid JSON or a non-object gives no redirects.
- * Entries are dropped when the target is not a non-empty string or is
- * neither an absolute path nor a URL with a scheme, a slug key contains "/",
- * an exact key is "/", ends in more than one slash or does not percent-decode,
- * the target is the key's own path or, for a slug key, anywhere under it, or
- * exact keys redirect in a loop (A -> B -> A). Problems are logged.
+ * Entries are dropped when the target is not a non-empty string, has a
+ * control character or is neither an absolute path nor a URL with a scheme, a
+ * slug key contains "/", an exact key is "/", ends in more than one slash or
+ * does not percent-decode, the target is the key's own path or, for a slug
+ * key, anywhere under it, or exact keys redirect in a loop (A -> B -> A).
+ * Problems are logged.
  */
 export function parseRedirects(text: string | undefined): Redirects {
   if (!text || text.trim() === '') return NONE;
@@ -152,6 +153,8 @@ export function parseRedirects(text: string | undefined): Redirects {
       }
     }
     if (typeof target !== 'string' || target === '') errors.push(`"${key}" has no target`);
+    // A Location cannot carry a newline, and browsers drop a tab: "/<tab>/host" is another host.
+    else if (/[\u0000-\u001f\u007f]/.test(target)) errors.push(`"${key}" has a control character in its target`);
     else if (!isExact && key.includes('/')) errors.push(`"${key}" is a slug key with a "/"`);
     else if (path === null) errors.push(`"${key}" does not percent-decode`);
     else if (isExact && path === '') errors.push(`"${key}" cannot be redirected`);
