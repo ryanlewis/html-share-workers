@@ -77,7 +77,8 @@ request does not matter. An entry whose target is its own path, or for
 a slug key anywhere under `/<slug>/`, is dropped when parsed (see
 Configuration). A full URL to the serving host at such a path cannot be caught
 then, so it is skipped on each request instead. A
-target must be an absolute path (`/...`) or a full URL with a scheme. The
+target must be an absolute path (`/...`) or a full URL with a scheme and, for
+`https:`, both slashes: browsers read `https:/host/` as a path on this host. The
 Location is the target's path, then the request sub-path for a slug key, then
 the target's query and the request query joined with `&`, then the target's
 fragment: `{"old":"/acme/old/?ref=x"}` sends `/old/page?a=1` to
@@ -190,7 +191,8 @@ dashboard. `IP_GATES`, `REDIRECTS`, `REWRITES` and `ANALYTICS_SNIPPET` are
 optional. `wrangler.toml` has no `[vars]` block and sets `keep_vars = true`.
 `IP_GATES`, `REDIRECTS` and `REWRITES` are parsed once per Worker isolate, so a bad value is logged once
 rather than on every request. Bad `REDIRECTS` entries are dropped and logged:
-a target that is not a non-empty string, a target that is neither `/...` nor a
+a target that is not a non-empty string, a target with a control character
+(such as a tab or newline), a target that is neither `/...` nor a
 full URL, a slug key containing `/`, the key `/`, a key ending in more than one
 slash, an exact key that does not percent-decode (keys are decoded, so
 `/caf%C3%A9/` and `/café/` are the same), a target that points back at the
