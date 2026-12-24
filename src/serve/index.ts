@@ -299,20 +299,14 @@ function loginAttempt(c: Ctx, limiter: DurableObjectNamespace<LoginLimiter>): Pr
 }
 
 /**
- * Largest login form read, in bytes. An upload sets the password in a request
- * header, and Cloudflare allows 128 KB of headers, so no password is longer
- * than that. The browser's form encoding at most triples it (%XX for each
- * byte), and 16 KiB is left for the field name or multipart framing. (Header
- * bytes that are not UTF-8 each become U+FFFD, nine bytes in the form; only a
- * password with tens of thousands of those would not fit.)
+ * Largest login form accepted, in bytes. Cloudflare allows 128 KB of request
+ * headers, so no password set through X-Share-Password is longer. Percent-encoding
+ * at most triples it, and 16 KiB is left for the field name or multipart framing.
+ * (Bytes that are not UTF-8 are stored as U+FFFD, which takes nine in the form:
+ * only a password with tens of thousands of them would not fit.)
  */
 const MAX_LOGIN_BYTES = (3 * 128 + 16) * 1024;
 
-/**
- * Answers 413 to a larger login form: on its Content-Length alone, or, when
- * there is none or Transfer-Encoding is set, once that many bytes have been
- * read.
- */
 const limitLoginBody = bodyLimit({
   maxSize: MAX_LOGIN_BYTES,
   onError: (c) => htmlResponse(loginPage(loginFormAction(c), 'too-long'), 413),
