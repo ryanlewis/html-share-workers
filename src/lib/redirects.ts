@@ -77,11 +77,13 @@ export function redirectLocation(target: string, subPath: string | null, search:
 
 /**
  * True for "/path" or a URL with a scheme, such as "https://host/path". Not
- * "//host" or "/\host", which browsers read as a link to another host.
+ * "//host" or "/\host", which browsers read as a link to another host, or
+ * "https:/host" or "https:host", which they read as a path on this one.
  */
 function isAbsoluteTarget(target: string): boolean {
   if (target.startsWith('/')) return !/^\/[/\\]/.test(target);
   if (!/^[a-z][a-z0-9+.-]*:/i.test(target)) return false;
+  if (/^https:(?![/\\]{2})/i.test(target)) return false;
   return URL.canParse(target);
 }
 

@@ -64,6 +64,8 @@ describe('parseRedirects', () => {
     ['{"/lhv/":"index/"}', 'not "/..." or a full URL'],
     ['{"old":"//evil.example/"}', 'not "/..." or a full URL'],
     ['{"old":"https://"}', 'not "/..." or a full URL'],
+    ['{"old":"https:/example.com/x/"}', 'not "/..." or a full URL'],
+    ['{"/lhv/":"https:example.com/x/"}', 'not "/..." or a full URL'],
     ['{"old":"/\\\\evil.example/"}', 'not "/..." or a full URL'],
     ['{"/caf%E9/":"/x/"}', 'does not percent-decode'],
     ['{"old":"/acme/old/\\n"}', 'has a control character in its target'],
