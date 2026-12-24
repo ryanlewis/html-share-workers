@@ -838,6 +838,33 @@ describe('GET, list and DELETE', () => {
     expect(await keys()).toEqual(before);
   });
 
+  it('can retry a failed delete of an artifact nested inside another', async () => {
+    await putHtml('/artifacts/acme/pr');
+    const now = new Date().toISOString();
+    await putArtifactIndex(env.BUCKET, 'pr/inner', HTML, { visibility: 'gated', gate: 'acme', created: now, updated: now, listed: false });
+    await env.BUCKET.put('gated/acme/pr/inner/y.js', 'y');
+    await env.BUCKET.put('gated/acme/pr/inner/z.js', 'z');
+    // R2 batch deletes are not atomic: this one fails after the first key.
+    const failing = new Proxy(env.BUCKET, {
+      get(target, prop) {
+        if (prop === 'delete') {
+          return async (batch: string | string[]) => {
+            if (typeof batch === 'string') return target.delete(batch);
+            await target.delete(batch[0]!);
+            throw new Error('R2 is down');
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const request = new Request(`${BASE}/artifacts/acme/pr/inner`, { method: 'DELETE', headers: { Authorization: `Bearer ${TOKEN}` } });
+    expect((await app.fetch(request, { ...env, BUCKET: failing } as Env)).status).toBe(500);
+
+    expect((await call('/artifacts/acme/pr/inner', { method: 'DELETE' })).status).toBe(200);
+    expect(await keys()).toEqual(['gated/acme/pr/index.html']);
+  });
+
   it('deletes within one gate only', async () => {
     await putHtml('/artifacts/acme/same');
     await putHtml('/artifacts/example/same');

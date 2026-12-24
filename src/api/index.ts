@@ -10,6 +10,7 @@ import {
   listArtifacts,
   LOCK_TTL_MS,
   metaScope,
+  objectKey,
   parseCustomMetadata,
   PUBLIC,
   putArtifactIndex,
@@ -339,7 +340,11 @@ api.delete(ARTIFACT, async (c) => {
     if (!(await readArtifactMeta(c.env.BUCKET, scope, slug)) && (await enclosingArtifact(c.env.BUCKET, scope, slug)) !== undefined) {
       throw new ApiError(404, 'artifact not found');
     }
-    await deleteKeys(c.env.BUCKET, keys);
+    // index.html last: it marks the artifact as real, so a delete that fails
+    // part way can be retried.
+    const indexKey = objectKey(scope, slug);
+    await deleteKeys(c.env.BUCKET, keys.filter((key) => key !== indexKey));
+    await c.env.BUCKET.delete(indexKey);
     return keys;
   });
   return c.json({ deleted: true, url: artifactUrl(scope, slug), ...scopeFields(scope), slug, objects: keys.length });
