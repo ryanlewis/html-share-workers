@@ -11,12 +11,24 @@ command-line client in `cli/`.
 |---|---|
 | `src/index.ts` | Hono app. Mounts the API at `/api` and serving at everything else. |
 | `src/api/index.ts` | Upload API (Hono sub-app, routes relative to `/api`). |
-| `src/serve/index.ts` | Serving (Hono sub-app): artifacts, index, redirects. |
+| `src/api/auth.ts` | Bearer token check. |
+| `src/api/files.ts` | Turns a multipart upload into files. |
+| `src/serve/index.ts` | Serving (Hono sub-app): artifacts, index, redirects, rewrites, password logins. |
+| `src/serve/cookie.ts` | Signed cookies for secured artifacts. |
+| `src/serve/pages.ts` | HTML of the generated pages: index, login form, 403 and 404. |
 | `src/env.ts` | `Env` bindings type and `machineTokens()` for `TOKEN_<MACHINE>` secrets. |
-| `src/lib/artifacts.ts` | Storage contract: scopes, R2 key layout, slug rules, metadata, listing. |
+| `src/lib/artifacts.ts` | Storage contract: scopes, R2 key layout, slug rules, metadata, listing, upload lock. |
 | `src/lib/gates.ts` | `parseGates()` for the `IP_GATES` config. |
+| `src/lib/redirects.ts` | Parses `REDIRECTS` and builds the `Location` of a redirect. |
+| `src/lib/rewrites.ts` | Parses `REWRITES`. |
+| `src/lib/config.ts` | Reads the JSON object in a config value. |
+| `src/lib/memo.ts` | Caches parsed config per isolate. |
 | `src/lib/cidr.ts` | IPv4 and IPv6 CIDR matching. |
+| `src/lib/content-type.ts` | Content types by file extension. |
+| `src/lib/login-limiter.ts` | `LoginLimiter` Durable Object, which counts password attempts. |
 | `src/lib/password.ts` | PBKDF2-SHA256 password hashing for secured artifacts. |
+| `cli/htmlshare` | Command-line client (bash). |
+| `cli/test.sh` | Smoke test of the client against a local Worker. |
 | `test/` | Vitest tests, run inside workerd with `@cloudflare/vitest-plugin`. |
 
 The API and serving only meet through `src/env.ts` and `src/lib/`; `src/index.ts`
@@ -31,8 +43,8 @@ should not need changing.
 | gated | `/<gate>/<slug>/<path>` | `gated/<gate>/<slug>/<path>` |
 
 An empty path means `index.html`. An artifact's metadata (`visibility`,
-`created`, `updated`, `listed`, `title`, `pwhash` for secured, and `gate` for
-gated) is stored as R2 custom metadata on its own `index.html`. Code passes an
+`created`, `updated`, `listed`, `title`, `uploadedBy`, `pwhash` for secured,
+and `gate` for gated) is stored as R2 custom metadata on its own `index.html`. Code passes an
 artifact's place around as a `Scope`: `{visibility: 'public'}`,
 `{visibility: 'secured'}` or `{visibility: 'gated', gate: '<name>'}`.
 
@@ -59,15 +71,26 @@ lock is taken.
 
 | Request | Response |
 |---|---|
-| `/` | Index generated from artifacts with `listed` set, newest first. Secured and gated entries are links only. Gated entries whose gate is not configured are left out. |
+| `/` | Index generated from artifacts with `listed` set, last updated first. An entry is a link with the title (or slug) and date, so anyone can read the title of a listed secured or gated artifact. Gated entries whose gate is not configured and public ones shadowed by a gate are left out. |
 | `/robots.txt` | `User-agent: *` / `Disallow: /` |
 | `/<slug>` | 308 to `/<slug>/` (the same for `/_/<slug>` and `/<gate>/<slug>`). |
 | `/<slug>/<path>` | The R2 object. A folder path serves its `index.html`; a folder without a trailing slash 308s to the slash form. |
-| `/<slug>/...` where slug is in `REDIRECTS` | 308 to the target, keeping the sub-path and query. Checked before the public lookup. |
-| An exact path in `REDIRECTS` (a key starting with `/`) | 308 to the target, keeping the query but not matching sub-paths. Checked first, before secured, gated and public lookups. |
-| An exact path in `REWRITES` | Served as the target folder path, with no redirect: the URL stays as requested. Checked after exact redirects. The target then goes through the rows below, so a gated target still needs its gate. |
+| `/<slug>/...` where slug is in `REDIRECTS` | 308 to the target, keeping the sub-path and query. |
+| An exact path in `REDIRECTS` (a key starting with `/`) | 308 to the target, keeping the query but not matching sub-paths. |
+| An exact path in `REWRITES` | Served as the target folder path, with no redirect: the URL stays as requested. A gated target still needs its gate. |
 | `/_/<slug>/...` | The object if the request has a valid cookie, otherwise a password form (401). |
-| `/<gate>/<slug>/...` | For each gate in `IP_GATES`: the object if `CF-Connecting-IP` is in that gate's ranges, otherwise 403. Checked before redirects and public artifacts. |
+| `/<gate>/<slug>/...` | For each gate in `IP_GATES`: the object if `CF-Connecting-IP` is in that gate's ranges, otherwise 403. |
+
+`GET` and `HEAD` requests are matched in this order, and the first match
+answers:
+
+1. `/` and `/robots.txt`
+2. exact redirects
+3. exact rewrites, which swap in the target path and carry on down this list
+4. secured artifacts (`/_/`)
+5. gates
+6. slug redirects
+7. public artifacts
 
 `REDIRECTS` is a JSON object of key to target. A key without a slash is a
 top-level slug: `/<slug>/...` redirects with its sub-path kept. A key starting
@@ -77,7 +100,7 @@ request does not matter. An entry whose target is its own path, or for
 a slug key anywhere under `/<slug>/`, is dropped when parsed (see
 Configuration). A full URL to the serving host at such a path cannot be caught
 then, so it is skipped on each request instead. A
-target must be an absolute path (`/...`) or a full URL with a scheme and, for
+target must be an absolute path (`/...`, but not `//...`) or a full URL with a scheme and, for
 `https:`, both slashes: browsers read `https:/host/` as a path on this host. The
 Location is the target's path, then the request sub-path for a slug key, then
 the target's query and the request query joined with `&`, then the target's
@@ -95,7 +118,7 @@ key's path is served as the target, and the browser stays on the URL it asked
 for. Keys follow the exact-key rules above. A target must start and end with
 `/`, with no `//`, query or fragment, and must not be under `/_/` (a secured
 page's login form posts back to the URL as requested), `/` itself or the key's
-own path, all checked after `.` and `..` segments are resolved. The target is routed
+own path; these last three are checked after `.` and `..` segments are resolved. The target is routed
 like any other request, so a client outside a gated target's ranges gets
 403, and nothing about the target is revealed. Rewrites do not chain, and an
 exact redirect on the same path wins. Links in the target page resolve against
@@ -107,10 +130,10 @@ dropped and logged. For example, to serve the listing at `/lhv/` itself:
 ```
 
 Content type comes from the object's stored `Content-Type`, then its file
-extension. Responses carry an `ETag` and answer `If-None-Match` with 304, and
+extension. Stored files carry an `ETag` and answer `If-None-Match` with 304, and
 `HEAD` works. Every response has `X-Robots-Tag: noindex`. Public files are
-cached for 5 minutes; secured and gated files get `Cache-Control: private,
-no-store`.
+cached for 5 minutes, and the index for 1 minute; secured and gated files get
+`Cache-Control: private, no-store`.
 
 ### Secured cookies
 
@@ -163,8 +186,8 @@ pages keep working:
 
 #### Adding a gate
 
-Add the gate to `IP_GATES` at deploy time; no code change is needed. For
-example:
+Add the gate to the `IP_GATES` secret (see "Deploying"); no code change is
+needed. For example:
 
 ```json
 {"acme":["192.0.2.0/24","2001:db8::/32"],"example":["198.51.100.0/24"]}
@@ -173,12 +196,13 @@ example:
 Then upload with `htmlshare ./build report --gate acme`, which serves at
 `/acme/report/`. A configured gate name is reserved as a public slug, so new
 public uploads with that name are refused. A public artifact uploaded with that
-name before the gate was added is shadowed: the gate is served instead.
+name before the gate was added is shadowed: the gate is served instead, and the
+index leaves the artifact out.
 
 ### Analytics
 
 When `ANALYTICS_SNIPPET` is set, it is appended to `<head>` on every HTML
-response, including the generated pages. The ETag of a rewritten page is
+response, including the generated pages. The ETag of a stored page is then
 weak and includes a hash of the snippet, so changing the snippet changes it.
 
 ## Configuration
@@ -218,7 +242,7 @@ wrangler secret put ANALYTICS_SNIPPET < snippet.html
 ```
 
 `gates.json` maps each gate name to its CIDRs, and `redirects.json` maps a
-slug to a target path:
+slug or an exact path to a target:
 
 ```json
 {"acme":["192.0.2.0/24","2001:db8::/32"],"example":["198.51.100.0/24"]}
@@ -276,6 +300,8 @@ npx tsc --noEmit       # type-check
 npx wrangler dev --local
 ```
 
+`cli/test.sh` runs the CLI against `wrangler dev --local` with a dummy token.
+
 ## Publishing with the CLI
 
 `cli/htmlshare` is a bash script that uploads from disk through the API. It
@@ -298,7 +324,9 @@ htmlshare rm q1-deck [--secured|--gate acme]
 - `--gate <name>` must name a gate the server has configured. There is no
   default gate.
 - It reads the server from `HTMLSHARE_URL` (default `https://share.rlew.io`)
-  and the token from `HTMLSHARE_TOKEN`, or from `~/.config/htmlshare/token`.
+  and the token from `HTMLSHARE_TOKEN`, or from `htmlshare/token` in
+  `$XDG_CONFIG_HOME` (`~/.config` when that is not set).
+- `--name <slug>` or `--slug <slug>` does the same as the second argument.
 - Each machine has its own token: the Worker secret `TOKEN_<MACHINE>`.
   Removing or blanking that secret revokes that machine only. The machine name
   is stored on each artifact as `uploadedBy`.
@@ -311,19 +339,22 @@ htmlshare rm q1-deck [--secured|--gate acme]
   password prints `Password: unchanged`. A replace must say `--secured` (or
   `--gate`) again, as the scope is part of the slug.
 - A directory must contain `index.html`. Dotfiles and dot-folders are skipped;
-  symlinks are followed.
+  symlinks are followed. The server takes at most 200 files. The CLI refuses a
+  directory when the path of any file, counted from the argument you gave,
+  contains a double quote, backslash, `=`, `;`, `,` or newline.
 - Secured: the password is printed once. Only a PBKDF2 hash is stored. A
-  generated password is 24 characters of base64url.
+  generated password is 24 characters of base64url. A `--pw` value cannot
+  contain a line break, or start or end with a space or tab.
 - The URL is copied to the clipboard (pbcopy, wl-copy or xclip) unless
   `HTMLSHARE_NO_CLIPBOARD` is set.
 
 ### API
 
-All routes need `Authorization: Bearer <token>`. Bodies are limited to 25 MB.
+All routes need `Authorization: Bearer <token>`.
 
 | Route | What it does |
 |---|---|
-| `PUT /api/artifacts/<scope>/<slug>` | Upload. Body is `text/html` (one page) or `multipart/form-data` (field name = path, must include `index.html`). Query `listed=true|false`, `title=...` (or headers `X-Share-Listed`, `X-Share-Title`). On a replace, a setting that is not sent keeps its old value; `listed=false` unlists and an empty `title=` clears the title. A new artifact is unlisted with no title. Secured: password in `X-Share-Password`, else generated and returned as `password`. Replacing a secured artifact without `X-Share-Password` keeps its password and returns `passwordUnchanged: true`; send `regenerate=true` (or header `X-Share-Password-Regenerate: 1`) to get a new generated one, which cannot be combined with `X-Share-Password`. `created` is kept and `updated` is set on a replace. An existing artifact is only replaced when the request sends `overwrite=true` (or header `X-Share-Overwrite: 1`); without it the PUT is a 409 and nothing changes. An empty `overwrite` is a 400. 201 when new, 200 when replaced, 409 when the artifact exists and `overwrite` is not set, when another PUT or DELETE of the same slug (for a gated slug, of any slug in the same gate) is in progress, or when a gated slug would nest inside another artifact of the same gate or contain one. |
+| `PUT /api/artifacts/<scope>/<slug>` | Upload a new artifact or replace one. See "Uploading" below. |
 | `GET /api/artifacts[?visibility=<scope>]` | List artifacts, all or one scope. Lists gated artifacts whose gate is no longer configured, too. |
 | `GET /api/artifacts/<scope>/<slug>` | Metadata, or 404. |
 | `DELETE /api/artifacts/<scope>/<slug>` | Delete every file of the artifact. 404 when there are none, or when the slug is only a folder inside another artifact. 409 when another PUT or DELETE of the same slug (for a gated slug, of any slug in the same gate) is in progress. |
@@ -335,9 +366,42 @@ DELETE still work on one, so a shadowed artifact can be removed.
 
 Errors are JSON: `{"error": "..."}`.
 
+#### Uploading
+
+The body is `text/html` for one page, or `multipart/form-data` for up to 200
+files, where each field name is a file's path and `index.html` is required.
+
+Each setting is a query parameter or a header. The query wins if both are sent.
+
+| Query | Header | What it does |
+|---|---|---|
+| `listed` | `X-Share-Listed` | `true` shows the artifact in the index, `false` hides it. An empty value means `true`. |
+| `title` | `X-Share-Title` | Title for the index, at most 200 characters. An empty value clears it. |
+| `overwrite` | `X-Share-Overwrite` | `true` allows replacing an existing artifact. An empty value is a 400. |
+| `regenerate` | `X-Share-Password-Regenerate` | Secured only. `true` replaces the password with a new generated one. An empty value is a 400. |
+| none | `X-Share-Password` | Secured only. The password to set. Cannot be combined with `regenerate`, and an empty value is a 400. |
+
+`1` and `0` work as `true` and `false`.
+
+- A new artifact is unlisted and has no title unless you set them. A secured
+  one without `X-Share-Password` gets a generated password, returned as
+  `password`.
+- A replace keeps `created`, and the old listed setting, title and password
+  unless you set them. It sets `updated`. A secured replace that kept its
+  password returns `passwordUnchanged: true`.
+
+| Status | When |
+|---|---|
+| 201 | The artifact is new. |
+| 200 | An existing artifact was replaced. |
+| 400 | The scope, slug, a setting or a file is not valid. |
+| 409 | The artifact exists and `overwrite` is not set; nothing changes. |
+| 409 | Another PUT or DELETE of the same slug (for a gated slug, of any slug in the same gate) is in progress. |
+| 409 | A gated slug would nest inside another artifact of the same gate, or contain one. |
+| 413 | The body is larger than 25 MiB. |
+| 415 | The `Content-Type` is not `text/html` or `multipart/form-data`. |
+
 Breaking change: before `overwrite`, a PUT to an existing slug replaced it.
 Clients that replace artifacts must now send `overwrite=true`. Deploy the
 Worker before updating the CLI: the CLI no longer checks for an existing
 slug itself, so against an older Worker it replaces one without `--force`.
-
-`cli/test.sh` runs the CLI against `wrangler dev --local` with a dummy token.

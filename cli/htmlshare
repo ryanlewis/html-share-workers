@@ -6,7 +6,8 @@
 #   htmlshare rm <slug> [--secured|--gate G]
 #
 # Needs bash and curl. Reads HTMLSHARE_URL (default https://share.rlew.io) and
-# HTMLSHARE_TOKEN, or the token from ~/.config/htmlshare/token.
+# HTMLSHARE_TOKEN, or the token from htmlshare/token in $XDG_CONFIG_HOME
+# (default ~/.config).
 
 set -euo pipefail
 

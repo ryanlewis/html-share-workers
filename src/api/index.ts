@@ -215,7 +215,7 @@ function parseStrictFlag(value: string | undefined, name: string): boolean {
 function readSettings(c: Context<ApiEnv>, scope: Scope): UploadSettings {
   const title = setting(c, 'title', 'X-Share-Title');
   const listed = parseFlag(setting(c, 'listed', 'X-Share-Listed'), 'listed');
-  // Strict: this one invalidates links.
+  // Strict: this one invalidates the shared password and its cookies.
   const regenerate = parseStrictFlag(setting(c, 'regenerate', 'X-Share-Password-Regenerate'), 'regenerate');
   const password = c.req.header('X-Share-Password');
   if (password !== undefined && scope.visibility !== 'secured') {
