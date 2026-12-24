@@ -161,7 +161,8 @@ cmd_ls() {
 	if command -v jq >/dev/null 2>&1; then
 		printf '%s' "$BODY" | jq -r '.artifacts[] | [.url, .updated[0:10], (if .listed then "listed" else "-" end), (.title // "")] | @tsv'
 	else
-		printf '%s' "$BODY" | grep -oE '"url":"[^"]*"' | sed -E 's/^"url":"(.*)"$/\1/'
+		# grep exits 1 when the list is empty.
+		printf '%s' "$BODY" | { grep -oE '"url":"[^"]*"' || true; } | sed -E 's/^"url":"(.*)"$/\1/'
 	fi
 }
 
@@ -185,6 +186,13 @@ cmd_rm() {
 	echo "Deleted: $(json_field url)"
 }
 
+# Takes the next positional argument of cmd_upload into its src or slug.
+upload_positional() {
+	if [ -z "$src" ]; then src="$1"
+	elif [ -z "$slug" ]; then slug="$1"
+	else die "unexpected argument: $1"; fi
+}
+
 cmd_upload() {
 	local src="" slug="" scope=public secured=0 gate="" password="" have_pw=0
 	local listed="" title="" have_title=0 force=0 newpw=0
@@ -200,21 +208,21 @@ cmd_upload() {
 			--title) [ $# -ge 2 ] || die "--title needs a value"; have_title=1; title="$2"; shift 2 ;;
 			--force) force=1; shift ;;
 			--name | --slug) [ $# -ge 2 ] || die "$1 needs a value"; slug="$2"; shift 2 ;;
-			--) shift; break ;;
+			--) shift; while [ $# -gt 0 ]; do upload_positional "$1"; shift; done ;;
 			-*) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
-			*)
-				if [ -z "$src" ]; then src="$1"
-				elif [ -z "$slug" ]; then slug="$1"
-				else die "unexpected argument: $1"; fi
-				shift ;;
+			*) upload_positional "$1"; shift ;;
 		esac
 	done
 	[ -n "$src" ] || { usage >&2; exit 2; }
 	[ -e "$src" ] || die "not found: $src"
+	# cd and curl give a leading "-" a meaning of its own.
+	case "$src" in -*) src="./$src" ;; esac
 	[ "$secured" = 1 ] && [ -n "$gate" ] && die "--secured and --gate cannot be combined"
 	[ "$have_pw" = 1 ] && [ -z "$password" ] && die "--pw is empty"
 	[ "$have_pw" = 1 ] && [ "$newpw" = 1 ] && die "--pw and --new-pw cannot be combined"
 	case "$password" in *$'\n'* | *$'\r'*) die "--pw contains a line break" ;; esac
+	# The password is sent as an HTTP header, which loses spaces and tabs at the ends.
+	case "$password" in [\ $'\t']* | *[\ $'\t']) die "--pw starts or ends with whitespace" ;; esac
 	[ "$secured" = 1 ] && scope=secured
 	[ -n "$gate" ] && scope="$gate"
 	[ -n "$slug" ] || slug="$(random_slug)"
@@ -234,7 +242,7 @@ cmd_upload() {
 			esac
 			body+=(-F "$rel=@\"$src/$rel\"")
 			count=$((count + 1))
-		done < <(cd "$src" && find -L . -type f ! -path '*/.*' -print0)
+		done < <(CDPATH="" cd "$src" && find -L . -type f ! -path '*/.*' -print0)
 		echo "Uploading $count files from $src"
 	elif [ -f "$src" ]; then
 		body=(-H 'Content-Type: text/html' --data-binary "@$src")
