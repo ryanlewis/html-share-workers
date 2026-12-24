@@ -757,6 +757,118 @@ describe('login rate limit', () => {
   });
 });
 
+describe('login body limit', () => {
+  // The longest password that fits in 128 KiB of request headers. Each "%" is
+  // three bytes in the form.
+  const LONGEST = '%'.repeat(128 * 1024);
+  const CHUNK = new TextEncoder().encode('a'.repeat(64 * 1024));
+  const CHUNKS = 160;
+
+  beforeEach(async () => {
+    await putArtifactIndex(env.BUCKET, 'deck', '<p>secret deck</p>', meta('secured', { pwhash: await hashPassword(PASSWORD, 1) }));
+  });
+
+  /** A login with the right password, then 10 MB of padding. `chunks` counts how much of it was read. */
+  function oversized(headers: Record<string, string>, slug = 'deck', overrides: Partial<Env> = {}) {
+    const read = { chunks: 0 };
+    const start = new TextEncoder().encode(`${new URLSearchParams({ password: PASSWORD })}&pad=`);
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(read.chunks === 0 ? start : CHUNK);
+          if (++read.chunks > CHUNKS) controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const res = fetchPath(
+      `/_/${slug}/`,
+      {
+        method: 'POST',
+        body,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': nextClientIp(), ...headers },
+        redirect: 'manual',
+      },
+      overrides,
+    );
+    return { res, read };
+  }
+
+  const size = String(new URLSearchParams({ password: PASSWORD }).toString().length + '&pad='.length + CHUNKS * CHUNK.length);
+
+  it.each([
+    ['with Content-Length', { 'Content-Length': size }, 0],
+    ['chunked', {}, 8],
+    ['with a small Content-Length beside Transfer-Encoding', { 'Content-Length': '10', 'Transfer-Encoding': 'chunked' }, 8],
+  ])('refuses an oversized body %s, without reading it all or checking the password', async (_kind, headers, mostChunks) => {
+    const derive = vi.spyOn(crypto.subtle, 'deriveBits');
+    try {
+      const { res: pending, read } = oversized(headers);
+      const res = await pending;
+      expect(res.status).toBe(413);
+      expect(res.headers.get('Set-Cookie')).toBeNull();
+      expect(res.headers.get('X-Robots-Tag')).toBe('noindex');
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      const html = await res.text();
+      expect(html).toContain('<form method="post"');
+      expect(html).toContain('too long');
+      expect(read.chunks).toBeLessThanOrEqual(mostChunks);
+      expect(derive).not.toHaveBeenCalled();
+    } finally {
+      derive.mockRestore();
+    }
+  });
+
+  it('counts an oversized attempt, and answers 429 once the limit is reached', async () => {
+    const ip = '198.18.0.4';
+    for (let i = 0; i < 10; i++) expect((await oversized({ 'CF-Connecting-IP': ip }).res).status).toBe(413);
+    const { res, read } = oversized({ 'CF-Connecting-IP': ip });
+    expect((await res).status).toBe(429);
+    expect(read.chunks).toBe(0);
+    expect((await login('deck', PASSWORD, undefined, ip)).status).toBe(429);
+  });
+
+  it('accepts the longest password an upload can set', async () => {
+    await putArtifactIndex(env.BUCKET, 'deck', '<p>secret deck</p>', meta('secured', { pwhash: await hashPassword(LONGEST, 1) }));
+    const form = new URLSearchParams({ password: LONGEST }).toString();
+    const kinds: Record<string, string>[] = [{ 'Content-Length': String(form.length) }, { 'Transfer-Encoding': 'chunked' }];
+    for (const headers of kinds) {
+      const res = await fetchPath('/_/deck/', {
+        method: 'POST',
+        body: form,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': nextClientIp(), ...headers },
+        redirect: 'manual',
+      });
+      expect(res.status).toBe(303);
+      expect(cookieFrom(res)).toMatch(/^share_auth=/);
+    }
+  });
+
+  it('leaves the answers that come before the password check alone', async () => {
+    for (const [slug, overrides, status] of [
+      ['nope', {}, 404],
+      ['Not-A-Slug', {}, 404],
+      ['deck', { COOKIE_SECRET: '' }, 500],
+      ['deck', { LOGIN_LIMIT: undefined }, 500],
+    ] as const) {
+      const { res, read } = oversized({}, slug, overrides);
+      expect((await res).status, slug).toBe(status);
+      expect((await res).headers.get('Set-Cookie'), slug).toBeNull();
+      expect(read.chunks, slug).toBe(0);
+    }
+  });
+
+  it('treats a body it cannot parse as a wrong password', async () => {
+    const res = await fetchPath('/_/deck/', {
+      method: 'POST',
+      body: 'not multipart',
+      headers: { 'Content-Type': 'multipart/form-data; boundary=x', 'CF-Connecting-IP': nextClientIp() },
+    });
+    expect(res.status).toBe(401);
+    expect(await res.text()).toContain('Wrong password.');
+  });
+});
+
 describe('analytics snippet', () => {
   beforeEach(async () => {
     await putArtifactIndex(env.BUCKET, 'deck', '<html><head><title>Deck</title></head><body>deck</body></html>', meta('public'));

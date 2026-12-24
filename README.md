@@ -121,6 +121,7 @@ expiry and a SHA-256 of the artifact's current `pwhash`. Changing the
 password invalidates old cookies. Replacing an artifact without a password
 keeps its hash, so old cookies stay valid; giving or regenerating a password
 changes the hash and invalidates them. If `COOKIE_SECRET` is unset, secured pages return 500.
+A login form larger than 400 KiB is refused with a 413, and still counts as a password attempt.
 
 Password attempts are limited to 10 a minute per client IP
 (`CF-Connecting-IP`; an IPv6 client counts as its /64), counted across all
