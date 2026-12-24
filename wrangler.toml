@@ -32,8 +32,9 @@ new_sqlite_classes = ["LoginLimiter"]
 #   COOKIE_SECRET       secret: HMAC key for secured-page cookies
 #   TOKEN_<MACHINE>     secret: upload bearer token, one per machine
 #   IP_GATES            secret: JSON, gate name -> CIDR list (optional)
-#   REDIRECTS           var: JSON, slug -> target path (optional)
+#   REDIRECTS           var: JSON, slug or exact path -> target (optional)
 #   REWRITES            var: JSON, exact path -> folder path served in place (optional)
 #   ANALYTICS_SNIPPET   secret: HTML added to <head> (optional)
 # See "Deploying" in the README. The `secrets.required` key is not used: it
-# cannot name the TOKEN_<MACHINE> secrets, and the last three are optional.
+# cannot name the TOKEN_<MACHINE> secrets, and IP_GATES and
+# ANALYTICS_SNIPPET are optional.
