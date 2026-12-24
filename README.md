@@ -77,7 +77,8 @@ request does not matter. An entry whose target is its own path, or for
 a slug key anywhere under `/<slug>/`, is dropped when parsed (see
 Configuration). A full URL to the serving host at such a path cannot be caught
 then, so it is skipped on each request instead. A
-target must be an absolute path (`/...`) or a full URL with a scheme. The
+target must be an absolute path (`/...`) or a full URL with a scheme and, for
+`https:`, both slashes: browsers read `https:/host/` as a path on this host. The
 Location is the target's path, then the request sub-path for a slug key, then
 the target's query and the request query joined with `&`, then the target's
 fragment: `{"old":"/acme/old/?ref=x"}` sends `/old/page?a=1` to
