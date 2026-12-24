@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "wrangler dev --local",
     "test": "vitest run",
-    "coverage": "vitest run --coverage.enabled --coverage.provider=istanbul --coverage.include='src/**'",
+    "coverage": "vitest run --coverage",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
