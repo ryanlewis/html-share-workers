@@ -73,9 +73,10 @@ lock is taken.
 top-level slug: `/<slug>/...` redirects with its sub-path kept. A key starting
 with `/` is an exact path, which can have several segments and can be a gate
 root, matched against the decoded path. A trailing slash on the key or the
-request does not matter. An entry whose target is its own path is dropped
-when parsed (see Configuration). A full URL to the serving host at the same
-path cannot be caught then, so it is skipped on each request instead. A
+request does not matter. An entry whose target is its own path, or for
+a slug key anywhere under `/<slug>/`, is dropped when parsed (see
+Configuration). A full URL to the serving host at such a path cannot be caught
+then, so it is skipped on each request instead. A
 target must be an absolute path (`/...`) or a full URL with a scheme. The
 Location is the target's path, then the request sub-path for a slug key, then
 the target's query and the request query joined with `&`, then the target's
@@ -92,7 +93,8 @@ listing at `/lhv/index/`:
 key's path is served as the target, and the browser stays on the URL it asked
 for. Keys follow the exact-key rules above. A target must start and end with
 `/`, with no `//`, query or fragment, and must not be under `/_/` (a secured
-page's login form posts back to the URL as requested). The target is routed
+page's login form posts back to the URL as requested), `/` itself or the key's
+own path, all checked after `.` and `..` segments are resolved. The target is routed
 like any other request, so a client outside a gated target's ranges gets
 403, and nothing about the target is revealed. Rewrites do not chain, and an
 exact redirect on the same path wins. Links in the target page resolve against
@@ -190,7 +192,8 @@ a target that is not a non-empty string, a target that is neither `/...` nor a
 full URL, a slug key containing `/`, the key `/`, a key ending in more than one
 slash, an exact key that does not percent-decode (keys are decoded, so
 `/caf%C3%A9/` and `/café/` are the same), a target that points back at the
-key's own path (including with a query or fragment), and every exact key in a
+key's own path (including with a query or fragment) or, for a slug key,
+anywhere under it, and every exact key in a
 loop of exact keys (`/a/` to `/b/` to `/a/`). For local runs,
 copy `.dev.vars.example` to `.dev.vars` (git-ignored) and edit it:
 

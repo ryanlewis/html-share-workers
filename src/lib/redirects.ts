@@ -39,6 +39,20 @@ export function pointsAt(target: string, base: string | URL, path: string): bool
 }
 
 /**
+ * True when target, resolved against base, has base's origin and slug as its
+ * first segment, at any depth. The slug's redirect would match its own target
+ * again, adding to the path each time: "/old/new/x", "/old/new/new/x".
+ */
+export function pointsInsideSlug(target: string, base: string | URL, slug: string): boolean {
+  try {
+    const resolved = new URL(target, base);
+    return resolved.origin === new URL(base).origin && decodeURIComponent(resolved.pathname.split('/')[1]!) === slug;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The Location for a redirect to target. For a slug key, subPath is the rest
  * of the request path after the slug and replaces the target's trailing
  * slash; for an exact key it is null. The request query is merged after the
@@ -72,11 +86,11 @@ function isAbsoluteTarget(target: string): boolean {
 }
 
 /**
- * The decoded path of a target without trailing slashes, or null for a URL
- * with a host or a path that serving would not match (a segment that does
- * not decode, or decodes to contain "/").
+ * The decoded path of a target, with dot segments resolved and without
+ * trailing slashes, or null for a URL with a host or a path that serving would
+ * not match (a segment that does not decode, or decodes to contain "/").
  */
-function targetPath(target: string): string | null {
+export function targetPath(target: string): string | null {
   if (!target.startsWith('/')) return null;
   try {
     const segments = new URL(target, NO_HOST).pathname.split('/').map(decodeURIComponent);
@@ -106,8 +120,8 @@ function exactKeysInLoops(exact: ReadonlyMap<string, string>): Set<string> {
  * Entries are dropped when the target is not a non-empty string or is
  * neither an absolute path nor a URL with a scheme, a slug key contains "/",
  * an exact key is "/", ends in more than one slash or does not percent-decode,
- * the target is the key's own path, or exact keys redirect in a loop
- * (A -> B -> A). Problems are logged.
+ * the target is the key's own path or, for a slug key, anywhere under it, or
+ * exact keys redirect in a loop (A -> B -> A). Problems are logged.
  */
 export function parseRedirects(text: string | undefined): Redirects {
   if (!text || text.trim() === '') return NONE;
@@ -142,8 +156,9 @@ export function parseRedirects(text: string | undefined): Redirects {
     else if (path === null) errors.push(`"${key}" does not percent-decode`);
     else if (isExact && path === '') errors.push(`"${key}" cannot be redirected`);
     else if (/\/\/$/.test(key)) errors.push(`"${key}" ends in more than one slash`);
-    else if (pointsAt(target, `${NO_HOST}${path}/`, path)) errors.push(`"${key}" redirects to itself`);
+    else if (isExact && pointsAt(target, `${NO_HOST}${path}/`, path)) errors.push(`"${key}" redirects to itself`);
     else if (!isAbsoluteTarget(target)) errors.push(`"${key}" has a target that is not "/..." or a full URL`);
+    else if (!isExact && pointsInsideSlug(target, NO_HOST, key)) errors.push(`"${key}" redirects to itself`);
     else if (isExact) {
       exact.set(path, target);
       exactKeys.set(path, key);
