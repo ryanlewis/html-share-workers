@@ -10,6 +10,7 @@ import {
   listArtifacts,
   LOCK_TTL_MS,
   metaScope,
+  objectKey,
   parseCustomMetadata,
   PUBLIC,
   putArtifactIndex,
@@ -153,18 +154,25 @@ async function deleteKeys(bucket: R2Bucket, keys: string[]): Promise<void> {
   }
 }
 
-/** Refuses a gated slug that would sit inside, or contain, another artifact of the same gate. */
-async function checkNesting(bucket: R2Bucket, scope: Scope, slug: string, nested: string[]) {
-  if (scope.visibility !== 'gated') return;
-  if (nested.length > 0) {
-    throw new ApiError(409, `"${slug}" would contain the existing artifact "${nested[0]}"`);
-  }
+/** The slug of the outermost artifact whose prefix holds this slug, if any (only possible for gated scopes). */
+async function enclosingArtifact(bucket: R2Bucket, scope: Scope, slug: string): Promise<string | undefined> {
+  if (scope.visibility !== 'gated') return undefined;
   const segments = slug.split('/');
   for (let i = 1; i < segments.length; i++) {
     const outer = segments.slice(0, i).join('/');
-    if (await readArtifactMeta(bucket, scope, outer)) {
-      throw new ApiError(409, `"${slug}" would sit inside the existing artifact "${outer}"`);
-    }
+    if (await readArtifactMeta(bucket, scope, outer)) return outer;
+  }
+  return undefined;
+}
+
+/** Refuses a gated slug that would sit inside, or contain, another artifact of the same gate. */
+async function checkNesting(bucket: R2Bucket, scope: Scope, slug: string, nested: string[]) {
+  if (nested.length > 0) {
+    throw new ApiError(409, `"${slug}" would contain the existing artifact "${nested[0]}"`);
+  }
+  const outer = await enclosingArtifact(bucket, scope, slug);
+  if (outer !== undefined) {
+    throw new ApiError(409, `"${slug}" would sit inside the existing artifact "${outer}"`);
   }
 }
 
@@ -327,7 +335,16 @@ api.delete(ARTIFACT, async (c) => {
   const keys = await withSlugLock(c.env.BUCKET, scope, slug, async () => {
     const { keys } = await scanArtifact(c.env.BUCKET, scope, slug);
     if (keys.length === 0) throw new ApiError(404, 'artifact not found');
-    await deleteKeys(c.env.BUCKET, keys);
+    // Without an artifact of its own, the slug may be a folder of an enclosing
+    // one. With neither, the keys are left over from a failed upload.
+    if (!(await readArtifactMeta(c.env.BUCKET, scope, slug)) && (await enclosingArtifact(c.env.BUCKET, scope, slug)) !== undefined) {
+      throw new ApiError(404, 'artifact not found');
+    }
+    // index.html last: it marks the artifact as real, so a delete that fails
+    // part way can be retried.
+    const indexKey = objectKey(scope, slug);
+    await deleteKeys(c.env.BUCKET, keys.filter((key) => key !== indexKey));
+    await c.env.BUCKET.delete(indexKey);
     return keys;
   });
   return c.json({ deleted: true, url: artifactUrl(scope, slug), ...scopeFields(scope), slug, objects: keys.length });
