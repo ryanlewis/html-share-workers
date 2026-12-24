@@ -273,6 +273,20 @@ describe('multipart', () => {
     expect(await keys()).toEqual([]);
   });
 
+  it.each([
+    ['app.js', 'application/x-part', 'text/javascript; charset=utf-8'],
+    ['data.bin', 'application/x-part', 'application/x-part'],
+    ['data.bin', '', 'application/octet-stream'],
+    ['x.constructor', 'application/x-part', 'application/x-part'],
+    ['x.constructor', '', 'application/octet-stream'],
+  ])('stores %s sent as %j with type %s', async (name, partType, stored) => {
+    const form = new FormData();
+    form.append('index.html', new File([HTML], 'index.html'));
+    form.append(name, new File(['x'], name, { type: partType }));
+    expect((await call('/artifacts/public/types', { method: 'PUT', body: form })).status).toBe(201);
+    expect((await env.BUCKET.head(`types/${name}`))?.httpMetadata?.contentType).toBe(stored);
+  });
+
   it('rejects text fields and duplicate paths', async () => {
     const form = new FormData();
     form.append('index.html', 'not a file');
