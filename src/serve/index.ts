@@ -16,7 +16,7 @@ import { typeFromExtension } from '../lib/content-type';
 import { type Gates, gatesFor } from '../lib/gates';
 import type { LoginAttempt, LoginLimiter } from '../lib/login-limiter';
 import { verifyPassword } from '../lib/password';
-import { pointsAt, type Redirects, redirectLocation, redirectsFor, trimSlashes } from '../lib/redirects';
+import { pointsAt, pointsInsideSlug, type Redirects, redirectLocation, redirectsFor, trimSlashes } from '../lib/redirects';
 import { rewritesFor } from '../lib/rewrites';
 import { COOKIE_NAME, cookieValues, setCookieHeader, signCookie, verifyCookie } from './cookie';
 import { forbiddenPage, indexPage, loginPage, notFoundPage } from './pages';
@@ -198,12 +198,15 @@ function exactRedirectFor(redirects: Redirects, url: URL, requestPath: RequestPa
   return redirectLocation(target, null, url.search);
 }
 
-/** Redirect target for a top-level slug, keeping the sub-path and query. */
+/**
+ * Redirect target for a top-level slug, keeping the sub-path and query. A
+ * target on this host inside the slug is skipped, as in exactRedirectFor.
+ */
 function redirectFor(redirects: Redirects, url: URL, path: RequestPath): string | null {
   const slug = path.decoded[0];
   if (slug === undefined) return null;
   const target = redirects.slugs.get(slug);
-  if (target === undefined || pointsAt(target, url, `/${slug}`)) return null;
+  if (target === undefined || pointsInsideSlug(target, url, slug)) return null;
   return redirectLocation(target, url.pathname.slice(1 + path.raw[0]!.length), url.search);
 }
 

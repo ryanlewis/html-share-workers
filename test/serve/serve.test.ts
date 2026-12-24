@@ -357,6 +357,11 @@ describe('rewrites', () => {
     expect(await res.text()).toBe('<p>report</p>');
   });
 
+  it('ignores a target that reaches a secured page through dot segments', async () => {
+    await putArtifactIndex(env.BUCKET, 'plan', '<p>plan</p>', meta('secured', { pwhash: await hashPassword(PASSWORD) }));
+    expect((await fetchPath('/talk/', {}, { REWRITES: '{"/talk/":"/a/../_/plan/"}' })).status).toBe(404);
+  });
+
   it('does not chain', async () => {
     const res = await fetchPath('/a/', { headers }, { REWRITES: '{"/a/":"/acme/","/acme/":"/acme/index/"}' });
     expect(res.status).toBe(404);
@@ -382,6 +387,15 @@ describe('config parsing', () => {
     await putArtifactIndex(env.BUCKET, 'deck', '<p>deck</p>', meta('public'));
     const redirects = { REDIRECTS: '{"/deck/":"https://share.test/deck/","deck":"https://share.test/deck/"}' };
     expect((await fetchPath('/deck/', { redirect: 'manual' }, redirects)).status).toBe(200);
+  });
+
+  it('skips a full-URL slug target inside the slug only on that host', async () => {
+    await putArtifactIndex(env.BUCKET, 'deck', '<p>deck</p>', meta('public'));
+    const target = (host: string) => ({ REDIRECTS: JSON.stringify({ deck: `https://${host}/deck/new/` }) });
+    expect((await fetchPath('/deck/', { redirect: 'manual' }, target('share.test'))).status).toBe(200);
+    expect((await fetchPath('/deck/x', { redirect: 'manual' }, target('other.test'))).headers.get('Location')).toBe(
+      'https://other.test/deck/new/x',
+    );
   });
 });
 

@@ -12,6 +12,10 @@ describe('parseRewrites', () => {
     ]);
   });
 
+  it('keeps a target with dot segments that resolves to an allowed folder', () => {
+    expect([...parseRewrites('{"/lhv/":"/_/../deck/"}')]).toEqual([['/lhv', '/_/../deck/']]);
+  });
+
   it.each([undefined, '', 'not json', '[]', 'null'])('gives no rewrites for %j', (text) => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     expect(parseRewrites(text).size).toBe(0);
@@ -31,7 +35,13 @@ describe('parseRewrites', () => {
     ['{"/lhv/":"/lhv/index/#top"}', 'not a folder path'],
     ['{"/lhv/":"/a%2Fb/"}', 'not a folder path'],
     ['{"/lhv/":"/_/secret/"}', 'secured target'],
+    ['{"/lhv/":"/a/../_/secret/"}', 'secured target'],
+    ['{"/lhv/":"/a/%2e%2e/_/secret/"}', 'secured target'],
+    ['{"/lhv/":"/a\\\\..\\\\_/secret/"}', 'secured target'],
+    ['{"/lhv/":"/a/../"}', 'not a folder path'],
+    ['{"/lhv/":"/\\\\:x/"}', 'not a folder path'],
     ['{"/lhv/":"/lhv/"}', 'rewrites to itself'],
+    ['{"/lhv/":"/a/../lhv/"}', 'rewrites to itself'],
   ])('drops and logs %s', (text, message) => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     expect(parseRewrites(text).size).toBe(0);

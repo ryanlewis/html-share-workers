@@ -46,6 +46,9 @@ describe('parseRedirects', () => {
     ['{"/lhv/":"."}', 'redirects to itself'],
     ['{"/café/":"/caf%C3%A9/"}', 'redirects to itself'],
     ['{"old":"/old/"}', 'redirects to itself'],
+    ['{"old":"/old/new/"}', 'redirects to itself'],
+    ['{"old":"/x/../old/new/?a=1#top"}', 'redirects to itself'],
+    ['{"café":"/caf%C3%A9/new/"}', 'redirects to itself'],
   ])('drops and logs %s', (text, message) => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const r = parseRedirects(text);
@@ -72,6 +75,11 @@ describe('parseRedirects', () => {
 
   it('accepts a full URL target', () => {
     expect([...parseRedirects('{"old":"https://example.com/x/"}').slugs]).toEqual([['old', 'https://example.com/x/']]);
+  });
+
+  it('keeps a slug target that only looks like it is inside the slug, and an exact key above its target', () => {
+    const r = parseRedirects('{"old":"/older/old/","a":"/a%2Fb/","/lhv/":"/lhv/index/"}');
+    expect([...r.slugs.keys(), ...r.exact.keys()]).toEqual(['old', 'a', '/lhv']);
   });
 
   it('decodes percent-encoded exact keys', () => {
