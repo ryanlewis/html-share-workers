@@ -69,6 +69,7 @@ describe('parseRedirects', () => {
     ['{"old":"/acme/old/\\n"}', 'has a control character in its target'],
     ['{"/lhv/":"https://example.com/\\r\\n"}', 'has a control character in its target'],
     ['{"/lhv/":"/\\t/evil.example/"}', 'has a control character in its target'],
+    ['{"/lhv/":"/\\n/evil.example/"}', 'has a control character in its target'],
   ])('drops and logs %s', (text, message) => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const r = parseRedirects(text);
