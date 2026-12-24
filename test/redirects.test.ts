@@ -110,6 +110,71 @@ describe('parseRedirects', () => {
     expect(parseRedirects('{"/a":"/b/","/b":"/c/"}').exact.size).toBe(2);
   });
 
+  it.each([
+    [undefined, []],
+    ['', []],
+    ['  ', []],
+    ['{"old":"/x/"}', []],
+    ['not json', ['REDIRECTS is not valid JSON; ignoring it']],
+    ['["old"]', ['REDIRECTS is not a JSON object; ignoring it']],
+    ['"old"', ['REDIRECTS is not a JSON object; ignoring it']],
+    ['null', ['REDIRECTS is not a JSON object; ignoring it']],
+  ])('logs only what is wrong with the whole value %j', (text, lines) => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const r = parseRedirects(text);
+    expect(log.mock.calls).toEqual(lines.map((line) => [line]));
+    if (lines.length > 0) expect(r).toEqual({ exact: new Map(), slugs: new Map() });
+  });
+
+  it.each([
+    ['{"a/b":5}', '"a/b" has no target'],
+    ['{"/%zz":5}', '"/%zz" has no target'],
+    ['{"/":5}', '"/" has no target'],
+    ['{"a/b":"/x/\\n"}', '"a/b" has a control character in its target'],
+    ['{"/%zz":"/x/\\n"}', '"/%zz" has a control character in its target'],
+    ['{"/a/":"/a/\\n"}', '"/a/" has a control character in its target'],
+    ['{"a":"/\\u0000"}', '"a" has a control character in its target'],
+    ['{"a":"/\\u001f"}', '"a" has a control character in its target'],
+    ['{"a":"/\\u007f"}', '"a" has a control character in its target'],
+    ['{"old//":"/x/"}', '"old//" is a slug key with a "/"'],
+    ['{"//":"/x/"}', '"//" cannot be redirected'],
+    ['{"/%61//":"/a/"}', '"/%61//" ends in more than one slash'],
+    ['{"old":"old/"}', '"old" has a target that is not "/..." or a full URL'],
+  ])('logs only the first reason to drop %s', (text, reason) => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    parseRedirects(text);
+    expect(log.mock.calls).toEqual([[`REDIRECTS has bad entries, which are ignored: ${reason}`]]);
+  });
+
+  it('logs every bad entry in one line, loops last, with keys as written', () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const r = parseRedirects('{"/b%2Fc/":"/d","/d/":"/b/c","x/":"/y/","old":"/acme/old/","z":""}');
+    expect(log.mock.calls).toEqual([
+      [
+        'REDIRECTS has bad entries, which are ignored: "x/" is a slug key with a "/"; "z" has no target; ' +
+          '"/b%2Fc/" is in a redirect loop; "/d/" is in a redirect loop',
+      ],
+    ]);
+    expect(r).toEqual({ exact: new Map(), slugs: new Map([['old', '/acme/old/']]) });
+  });
+
+  it('decodes an encoded slash in an exact key, and leaves a slug key as written', () => {
+    const r = parseRedirects('{"/a%2Fb/":"/x/","/c%2F":"/x/","%64":"/y/"}');
+    expect([...r.exact.keys()]).toEqual(['/a/b', '/c']);
+    expect([...r.slugs.keys()]).toEqual(['%64']);
+  });
+
+  it('uses the last of two keys for the same path', () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect([...parseRedirects('{"/a":"/x/","/a/":"/y/"}').exact]).toEqual([['/a', '/y/']]);
+    expect(log).not.toHaveBeenCalled();
+    parseRedirects('{"/a":"/x/","/a/":"/b/","/b":"/a"}');
+    expect(log.mock.calls[0]![0]).toContain('"/a/" is in a redirect loop');
+    // A dropped entry does not count as the last one.
+    parseRedirects('{"/a":"/b/","/b":"/a","/a/":5}');
+    expect(log.mock.calls[1]![0]).toContain('"/a" is in a redirect loop');
+  });
+
   it('keeps the good entries next to a bad one', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const r = parseRedirects('{"/":"/x/","old":"/acme/old/"}');
