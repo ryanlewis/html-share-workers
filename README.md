@@ -267,6 +267,7 @@ machine, run `wrangler secret delete TOKEN_WORKLAPTOP`.
 ```sh
 npm ci --ignore-scripts
 npm test               # vitest in workerd
+npm run coverage       # tests with coverage, report in coverage/
 npx tsc --noEmit       # type-check
 npx wrangler dev --local
 ```
