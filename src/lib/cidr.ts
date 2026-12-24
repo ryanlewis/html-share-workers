@@ -52,6 +52,8 @@ function parseIPv6(text: string): bigint | null {
   if (halves.length > 2) return null;
   let hextets: bigint[];
   if (halves.length === 2) {
+    // An IPv4 part is only valid as the last 32 bits, so never before "::".
+    if (halves[0]!.includes('.')) return null;
     const head = parseHextets(halves[0]!);
     const tail = parseHextets(halves[1]!);
     if (!head || !tail) return null;

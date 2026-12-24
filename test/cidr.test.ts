@@ -22,6 +22,11 @@ describe('parseAddress', () => {
     expect(parseAddress('::ffff:c000:207')).toEqual(parseAddress('192.0.2.7'));
   });
 
+  it('reads a dotted IPv4 part as the last 32 bits', () => {
+    expect(parseAddress('64:ff9b::192.0.2.1')).toEqual(parseAddress('64:ff9b::c000:201'));
+    expect(parseAddress('1:2:3:4:5:6:192.0.2.1')).toEqual(parseAddress('1:2:3:4:5:6:c000:201'));
+  });
+
   it.each([
     '',
     '192.0.2',
@@ -37,6 +42,9 @@ describe('parseAddress', () => {
     '2001:db8::12345',
     '2001:db8::192.0.2.1:5',
     '::ffff:192.0.2.256',
+    '192.0.2.1::',
+    '192.0.2.1::1',
+    '1:192.0.2.1::',
     'fe80::1%eth0',
     'not-an-ip',
     ':::',
@@ -62,7 +70,7 @@ describe('parseCidr', () => {
     expect(parseCidr('\t2001:db8::/32\n')).toEqual(parseCidr('2001:db8::/32'));
   });
 
-  it.each(['192.0.2.0/33', '2001:db8::/129', '192.0.2.0/', '192.0.2.0/x', '192.0.2.0/24/1', '/24', '192.0.2.0/024'])(
+  it.each(['192.0.2.0/33', '2001:db8::/129', '192.0.2.0/', '192.0.2.0/x', '192.0.2.0/24/1', '/24', '192.0.2.0/024', '192.0.2.0::/24'])(
     'rejects %j',
     (cidr) => {
       expect(parseCidr(cidr)).toBeNull();
