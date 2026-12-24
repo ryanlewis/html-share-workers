@@ -1,7 +1,23 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { parseRedirects, pointsAt, redirectLocation } from '../src/lib/redirects';
+import { parseRedirects, pointsAt, redirectLocation, trimSlashes } from '../src/lib/redirects';
 
 afterEach(() => vi.restoreAllMocks());
+
+describe('trimSlashes', () => {
+  const long = '/'.repeat(16_000);
+  it.each([
+    ['empty', '', ''],
+    ['one slash', '/', ''],
+    ['all slashes', '///', ''],
+    ['no trailing slash', '/a/b', '/a/b'],
+    ['trailing slashes', '/a/b//', '/a/b'],
+    ['inner slashes', '//a//b/', '//a//b'],
+    ['a long run at the end', `/a${long}`, '/a'],
+    ['a long run before the end', `${long}x`, `${long}x`],
+  ])('trims only the end: %s', (_name, path, expected) => {
+    expect(trimSlashes(path)).toBe(expected);
+  });
+});
 
 describe('parseRedirects', () => {
   it('splits exact-path keys from slug keys', () => {

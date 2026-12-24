@@ -17,8 +17,11 @@ const NONE: Redirects = { exact: new Map(), slugs: new Map() };
 /** Base for resolving targets when the serving host is not known. */
 const NO_HOST = 'https://no-host.invalid';
 
+/** Scans from the end: /\/+$/ is quadratic on a long run of slashes elsewhere, and request paths come through here. */
 export function trimSlashes(path: string): string {
-  return path.replace(/\/+$/, '');
+  let end = path.length;
+  while (path[end - 1] === '/') end--;
+  return path.slice(0, end);
 }
 
 /**
