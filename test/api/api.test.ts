@@ -88,7 +88,7 @@ describe('auth', () => {
     expect(await res.json()).toEqual({ error: 'missing or invalid bearer token' });
   });
 
-  it.each(['wrong-token', 'test-token-and-more', 'test-toke', ''])('rejects token %j', async (token) => {
+  it.each(['wrong-token', 'TEST-TOKEN', 'test-token-and-more', 'test-toke', ''])('rejects token %j', async (token) => {
     expect((await call('/artifacts', {}, token)).status).toBe(401);
   });
 
@@ -99,6 +99,8 @@ describe('auth', () => {
 
   it('accepts the right token', async () => {
     expect((await call('/artifacts')).status).toBe(200);
+    const lowercase = await exports.default.fetch(`${BASE}/artifacts`, { headers: { Authorization: `bearer  ${TOKEN}` } });
+    expect(lowercase.status).toBe(200);
   });
 
   it('rejects a revoked machine while others still work', async () => {
@@ -145,7 +147,7 @@ describe('auth', () => {
 });
 
 describe('routing', () => {
-  it.each(['/', '/nope', '/artifacts/public', '/artifactsx'])('returns JSON 404 for unknown path %s', async (path) => {
+  it.each(['', '/', '/nope', '/artifacts/public', '/artifactsx'])('returns JSON 404 for unknown path %s', async (path) => {
     const res = await call(path);
     expect(res.status).toBe(404);
     expect(res.headers.get('content-type')).toContain('application/json');
@@ -424,6 +426,20 @@ describe('slug lock', () => {
   it('takes over a lock that has expired', async () => {
     expect(await acquireSlugLock(env.BUCKET, PUBLIC, 'site', Date.now() - LOCK_TTL_MS - 1)).not.toBeNull();
     expect((await putHtml('/artifacts/public/site')).status).toBe(201);
+  });
+
+  it('holds a lock until its expiry, and takes over one with no expiry', async () => {
+    const now = Date.now();
+    expect(await acquireSlugLock(env.BUCKET, PUBLIC, 'site', now)).not.toBeNull();
+    expect(await acquireSlugLock(env.BUCKET, PUBLIC, 'site', now + LOCK_TTL_MS - 1)).toBeNull();
+    expect(await acquireSlugLock(env.BUCKET, PUBLIC, 'site', now + LOCK_TTL_MS)).not.toBeNull();
+    await env.BUCKET.put(lockKey(PUBLIC, 'broken'), 'x');
+    expect(await acquireSlugLock(env.BUCKET, PUBLIC, 'broken')).not.toBeNull();
+  });
+
+  it('counts a lock released between the put and the look at it as held', async () => {
+    const bucket = { put: async () => null, head: async () => null } as unknown as R2Bucket;
+    expect(await acquireSlugLock(bucket, PUBLIC, 'site')).toBeNull();
   });
 
   it('lets only one of two requests take over an expired lock', async () => {

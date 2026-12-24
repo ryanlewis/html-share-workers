@@ -51,6 +51,7 @@ describe('validateSlug', () => {
     'a.b',
     'café',
     'a%2fb',
+    'a\nb',
   ])('rejects %j', (slug) => {
     expect(validateSlug(PUBLIC, slug).ok).toBe(false);
     expect(validateSlug(ACME, slug).ok).toBe(false);
@@ -113,7 +114,7 @@ describe('validatePath', () => {
     expect(validatePath(path).ok).toBe(true);
   });
 
-  it.each(['/index.html', '../x', 'a/../b', './a', 'a//b', 'a\\b', 'a\nb', '//', '/'])('rejects %j', (path) => {
+  it.each(['/index.html', '../x', 'a/../b', './a', 'a//b', 'a\\b', 'a\nb', 'a\0b', 'a\x7fb', '//', '/'])('rejects %j', (path) => {
     expect(validatePath(path).ok).toBe(false);
   });
 });
@@ -179,7 +180,10 @@ describe('metadata', () => {
     expect(parseCustomMetadata({})).toBeNull();
     expect(parseCustomMetadata({ ...base, visibility: 'private' })).toBeNull();
     expect(parseCustomMetadata({ ...base, listed: 'yes' })).toBeNull();
-    expect(parseCustomMetadata({ ...base, created: 'yesterday' })).toBeNull();
+    for (const time of ['yesterday', '2026-99-99T12:00:00Z', 'Oct 24, 2026']) {
+      expect(parseCustomMetadata({ ...base, created: time }), time).toBeNull();
+      expect(parseCustomMetadata({ ...base, updated: time }), time).toBeNull();
+    }
     const { updated: _updated, ...noUpdated } = base;
     expect(parseCustomMetadata(noUpdated)).toBeNull();
     // A secured artifact without a password hash must not be served.
@@ -277,6 +281,8 @@ describe('R2 helpers', () => {
     await putArtifactIndex(env.BUCKET, 'delta', 'd', meta(gated('example')));
     // Gated metadata under the wrong gate is not an artifact.
     await env.BUCKET.put('gated/example/wrong/index.html', 'w', { customMetadata: toCustomMetadata(meta(gated('acme'))) });
+    // Nor is a page at a key no public slug can have.
+    await env.BUCKET.put('two/parts/index.html', 'x', { customMetadata: toCustomMetadata(meta()) });
     await env.BUCKET.put('robots.txt', 'User-agent: *\nDisallow: /');
     await env.BUCKET.put('orphan/index.html', 'no metadata');
   }
