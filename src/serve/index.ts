@@ -1,4 +1,5 @@
 import { Hono, type Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import type { AppEnv, Env } from '../env';
 import {
   gatedScope,
@@ -297,6 +298,20 @@ function loginAttempt(c: Ctx, limiter: DurableObjectNamespace<LoginLimiter>): Pr
   return limiter.getByName(key, { locationHint: 'weur' }).attempt();
 }
 
+/**
+ * Largest login form accepted, in bytes. Cloudflare allows 128 KB of request
+ * headers, so no password set through X-Share-Password is longer. Percent-encoding
+ * at most triples it, and 16 KiB is left for the field name or multipart framing.
+ * (Bytes that are not UTF-8 are stored as U+FFFD, which takes nine in the form:
+ * only a password with tens of thousands of them would not fit.)
+ */
+const MAX_LOGIN_BYTES = (3 * 128 + 16) * 1024;
+
+const limitLoginBody = bodyLimit({
+  maxSize: MAX_LOGIN_BYTES,
+  onError: (c) => htmlResponse(loginPage(loginFormAction(c), 'too-long'), 413),
+});
+
 async function securedLogin(c: Ctx, segments: string[], trailingSlash: boolean): Promise<Response> {
   const parts = slugAndPath(SECURED, segments, trailingSlash);
   if (!parts) return notFound();
@@ -321,6 +336,10 @@ async function securedLogin(c: Ctx, segments: string[], trailingSlash: boolean):
 
   let password: unknown;
   try {
+    // Not middleware on the route: here the limiter has already counted the
+    // attempt, so an oversized one costs the client the same as any other.
+    const tooLarge = await limitLoginBody(c, async () => {});
+    if (tooLarge) return tooLarge;
     password = (await c.req.parseBody()).password;
   } catch {
     password = undefined;

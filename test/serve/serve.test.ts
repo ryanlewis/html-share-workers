@@ -51,17 +51,36 @@ function nextClientIp(): string {
   return `203.0.113.${loginClient % 256}`;
 }
 
-function login(slug: string, password: string, path = `/_/${slug}/`, ip = nextClientIp(), overrides: Partial<Env> = {}): Promise<Response> {
+/** Posts a login form body as it is. `headers` can replace the client IP and content type. */
+function postLogin(path: string, body: BodyInit, headers: Record<string, string> = {}, overrides: Partial<Env> = {}): Promise<Response> {
   return fetchPath(
     path,
     {
       method: 'POST',
-      body: new URLSearchParams({ password }),
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': ip },
+      body,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': nextClientIp(), ...headers },
       redirect: 'manual',
     },
     overrides,
   );
+}
+
+function login(slug: string, password: string, path = `/_/${slug}/`, ip = nextClientIp(), overrides: Partial<Env> = {}): Promise<Response> {
+  return postLogin(path, new URLSearchParams({ password }), { 'CF-Connecting-IP': ip }, overrides);
+}
+
+const limiterFor = (key: string) => env.LOGIN_LIMIT!.getByName(key);
+
+/** The count in a client key's current window, or undefined if it holds none. */
+function countFor(key: string): Promise<number | undefined> {
+  return runInDurableObject(limiterFor(key), (_limiter: LoginLimiter, state) => state.storage.kv.get<{ count: number }>('window')?.count);
+}
+
+/** Sets a client key's window, opened `ageMs` ago. */
+function setWindow(key: string, count: number, ageMs = 0): Promise<void> {
+  return runInDurableObject(limiterFor(key), (_limiter: LoginLimiter, state) => {
+    state.storage.kv.put('window', { start: Date.now() - ageMs, count });
+  });
 }
 
 beforeEach(clearBucket);
@@ -653,20 +672,6 @@ describe('login rate limit', () => {
     await putArtifactIndex(env.BUCKET, 'other', '<p>other deck</p>', meta('secured', { pwhash: await hashPassword('other', 1) }));
   });
 
-  const limiterFor = (key: string) => env.LOGIN_LIMIT!.getByName(key);
-
-  /** The count in a client key's current window, or undefined if it holds none. */
-  function countFor(key: string): Promise<number | undefined> {
-    return runInDurableObject(limiterFor(key), (_limiter: LoginLimiter, state) => state.storage.kv.get<{ count: number }>('window')?.count);
-  }
-
-  /** Sets a client key's window, opened `ageMs` ago. */
-  function setWindow(key: string, count: number, ageMs = 0): Promise<void> {
-    return runInDurableObject(limiterFor(key), (_limiter: LoginLimiter, state) => {
-      state.storage.kv.put('window', { start: Date.now() - ageMs, count });
-    });
-  }
-
   async function expectLimited(res: Response): Promise<void> {
     expect(res.status).toBe(429);
     expect(res.headers.get('Set-Cookie')).toBeNull();
@@ -754,6 +759,97 @@ describe('login rate limit', () => {
     expect(res.status).toBe(500);
     expect(res.headers.get('Set-Cookie')).toBeNull();
     expect(await res.text()).not.toContain('secret deck');
+  });
+});
+
+describe('login body limit', () => {
+  // An oversized body: a login with the right password, then 10 MB of padding.
+  const START = new TextEncoder().encode(`${new URLSearchParams({ password: PASSWORD })}&pad=`);
+  const PADDING = new TextEncoder().encode('a'.repeat(64 * 1024));
+  const PADDING_CHUNKS = 160;
+  const SIZE = START.length + PADDING_CHUNKS * PADDING.length;
+
+  beforeEach(async () => {
+    await putArtifactIndex(env.BUCKET, 'deck', '<p>secret deck</p>', meta('secured', { pwhash: await hashPassword(PASSWORD, 1) }));
+  });
+
+  /** Posts the oversized body. `chunks` is how much of it had been read by the time of the answer. */
+  async function oversized(headers: Record<string, string> = {}, slug = 'deck', overrides: Partial<Env> = {}) {
+    let chunks = 0;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(chunks === 0 ? START : PADDING);
+          if (++chunks > PADDING_CHUNKS) controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const res = await postLogin(`/_/${slug}/`, body, headers, overrides);
+    return { res, chunks };
+  }
+
+  it.each([
+    ['with Content-Length', { 'Content-Length': String(SIZE) }, 0],
+    ['chunked', {}, 8],
+    ['with a small Content-Length beside Transfer-Encoding', { 'Content-Length': '10', 'Transfer-Encoding': 'chunked' }, 8],
+  ])('refuses an oversized body %s, without reading it all or checking the password', async (_kind, headers, mostChunks) => {
+    const derive = vi.spyOn(crypto.subtle, 'deriveBits');
+    try {
+      const { res, chunks } = await oversized(headers);
+      expect(res.status).toBe(413);
+      expect(res.headers.get('Set-Cookie')).toBeNull();
+      expect(res.headers.get('X-Robots-Tag')).toBe('noindex');
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      const html = await res.text();
+      expect(html).toContain('<form method="post"');
+      expect(html).toContain('too long');
+      expect(chunks).toBeLessThanOrEqual(mostChunks);
+      expect(derive).not.toHaveBeenCalled();
+    } finally {
+      derive.mockRestore();
+    }
+  });
+
+  it('counts an oversized attempt, and answers 429 to one over the rate limit', async () => {
+    const ip = '192.0.2.14';
+    expect((await oversized({ 'CF-Connecting-IP': ip })).res.status).toBe(413);
+    expect(await countFor(ip)).toBe(1);
+    await setWindow(ip, 10);
+    const { res, chunks } = await oversized({ 'CF-Connecting-IP': ip });
+    expect(res.status).toBe(429);
+    expect(chunks).toBe(0);
+  });
+
+  it('accepts the longest password an upload can set', async () => {
+    // Fills 128 KiB of request headers. Each "%" is three bytes in the form.
+    const longest = '%'.repeat(128 * 1024);
+    await putArtifactIndex(env.BUCKET, 'deck', '<p>secret deck</p>', meta('secured', { pwhash: await hashPassword(longest, 1) }));
+    const form = new URLSearchParams({ password: longest }).toString();
+    const kinds: Record<string, string>[] = [{ 'Content-Length': String(form.length) }, { 'Transfer-Encoding': 'chunked' }];
+    for (const headers of kinds) {
+      const res = await postLogin('/_/deck/', form, headers);
+      expect(res.status).toBe(303);
+      expect(cookieFrom(res)).toMatch(/^share_auth=/);
+    }
+  });
+
+  it.each([
+    ['an unknown slug', 'nope', {}, 404],
+    ['an invalid slug', 'Not-A-Slug', {}, 404],
+    ['a missing COOKIE_SECRET', 'deck', { COOKIE_SECRET: '' }, 500],
+    ['a missing LOGIN_LIMIT', 'deck', { LOGIN_LIMIT: undefined }, 500],
+  ])('answers %s as before, without reading the body', async (_case, slug, overrides, status) => {
+    const { res, chunks } = await oversized({}, slug, overrides);
+    expect(res.status).toBe(status);
+    expect(res.headers.get('Set-Cookie')).toBeNull();
+    expect(chunks).toBe(0);
+  });
+
+  it('treats a body it cannot parse as a wrong password', async () => {
+    const res = await postLogin('/_/deck/', 'not multipart', { 'Content-Type': 'multipart/form-data; boundary=x' });
+    expect(res.status).toBe(401);
+    expect(await res.text()).toContain('Wrong password.');
   });
 });
 
