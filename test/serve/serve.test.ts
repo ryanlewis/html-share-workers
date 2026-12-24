@@ -247,6 +247,12 @@ describe('redirects', () => {
     expect(res.headers.get('Location')).toBe('/evil.example/x');
   });
 
+  it('does not answer 500 when a target has a newline', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const res = await fetchPath('/old/page', { redirect: 'manual' }, { REDIRECTS: '{"old":"/acme/old/\\n"}' });
+    expect(res.status).toBe(404);
+  });
+
   it('wins over a public artifact with the same slug', async () => {
     await putArtifactIndex(env.BUCKET, 'old-overview', '<p>old</p>', meta('public'));
     const res = await fetchPath('/old-overview/', { redirect: 'manual' }, { REDIRECTS });
