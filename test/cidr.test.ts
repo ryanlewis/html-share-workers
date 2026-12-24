@@ -35,6 +35,8 @@ describe('parseAddress', () => {
     '1:2:3:4:5:6:7::8',
     '2001:db8::g',
     '2001:db8::12345',
+    '2001:db8::192.0.2.1:5',
+    '::ffff:192.0.2.256',
     'fe80::1%eth0',
     'not-an-ip',
     ':::',
@@ -51,6 +53,13 @@ describe('parseCidr', () => {
 
   it('clears host bits below the prefix', () => {
     expect(parseCidr('192.0.2.77/24')).toEqual(parseCidr('192.0.2.0/24'));
+    expect(parseCidr('2001:db8::77/32')).toEqual(parseCidr('2001:db8::/32'));
+    expect(parseCidr('::ffff:192.0.2.77/120')).toEqual(parseCidr('192.0.2.0/24'));
+  });
+
+  it('ignores spaces around an entry', () => {
+    expect(parseCidr(' 192.0.2.0/24 ')).toEqual(parseCidr('192.0.2.0/24'));
+    expect(parseCidr('\t2001:db8::/32\n')).toEqual(parseCidr('2001:db8::/32'));
   });
 
   it.each(['192.0.2.0/33', '2001:db8::/129', '192.0.2.0/', '192.0.2.0/x', '192.0.2.0/24/1', '/24', '192.0.2.0/024'])(
@@ -92,6 +101,9 @@ describe('ipAllowed', () => {
   it('matches IPv4 against an IPv4-mapped IPv6 range', () => {
     expect(ipAllowed('192.0.2.1', ranges('::ffff:192.0.2.0/120'))).toBe(true);
     expect(ipAllowed('192.0.3.1', ranges('::ffff:192.0.2.0/120'))).toBe(false);
+    expect(ipAllowed('192.0.2.1', ranges('::ffff:0:0/96'))).toBe(true);
+    // A shorter prefix is an IPv6 range.
+    expect(ipAllowed('192.0.2.1', ranges('::ffff:0:0/90'))).toBe(false);
   });
 
   it('allows everything only with an explicit /0', () => {
