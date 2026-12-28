@@ -6,7 +6,7 @@ describe('hashPassword', () => {
     const stored = await hashPassword('correct horse');
     const [scheme, iterations, salt, hash] = stored.split('$');
     expect(scheme).toBe('pbkdf2-sha256');
-    expect(Number(iterations)).toBe(MAX_ITERATIONS);
+    expect(iterations).toBe('100000');
     expect(atob(salt!)).toHaveLength(16);
     expect(atob(hash!)).toHaveLength(32);
   });
@@ -29,6 +29,21 @@ describe('verifyPassword', () => {
     expect(await verifyPassword('hunter2', stored)).toBe(true);
     expect(await verifyPassword('hunter3', stored)).toBe(false);
     expect(await verifyPassword('', stored)).toBe(false);
+  });
+
+  it('accepts a hash made by another PBKDF2-SHA256 implementation, and only that exact hash', async () => {
+    // From Node's crypto.pbkdf2Sync. Capitals, outer spaces, a ligature and the
+    // length would each show a password changed before hashing.
+    const password = ` Pässwörd ﬁ ${'x'.repeat(80)}`;
+    const salt = 'Zml4dHVyZS1zYWx0LTE2Yg==';
+    const hash = Uint8Array.from(atob('w1rS6vQwOVinToCCeuWvqZZoY3tfAHJDe8I0NJuFMYg='), (ch) => ch.charCodeAt(0));
+    const stored = (bytes: Uint8Array) => `pbkdf2-sha256$1000$${salt}$${btoa(String.fromCharCode(...bytes))}`;
+    expect(await verifyPassword(password, stored(hash))).toBe(true);
+    for (const i of [0, 31]) {
+      const changed = hash.slice();
+      changed[i]! ^= 1;
+      expect(await verifyPassword(password, stored(changed)), `byte ${i}`).toBe(false);
+    }
   });
 
   it('honours the stored iteration count', async () => {
@@ -56,7 +71,7 @@ describe('verifyPassword', () => {
       `pbkdf2-sha256$${MAX_ITERATIONS + 1}$${salt}$${hash}`,
       `pbkdf2-sha256$1000$!!notbase64$${hash}`,
       `pbkdf2-sha256$1000$$${hash}`,
-      `pbkdf2-sha256$1000$${salt}$${btoa('short')}`,
+      `pbkdf2-sha256$1000$${salt}$${btoa(atob(hash!).slice(0, 16))}`,
       `${good}$extra`,
     ];
     for (const stored of bad) {

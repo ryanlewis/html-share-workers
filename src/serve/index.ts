@@ -1,4 +1,5 @@
 import { Hono, type Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import type { AppEnv, Env } from '../env';
 import {
   gatedScope,
@@ -12,10 +13,11 @@ import {
   validateSlug,
 } from '../lib/artifacts';
 import { clientNetwork, ipAllowed } from '../lib/cidr';
+import { typeFromExtension } from '../lib/content-type';
 import { type Gates, gatesFor } from '../lib/gates';
 import type { LoginAttempt, LoginLimiter } from '../lib/login-limiter';
 import { verifyPassword } from '../lib/password';
-import { pointsAt, type Redirects, redirectLocation, redirectsFor, trimSlashes } from '../lib/redirects';
+import { pointsAt, pointsInsideSlug, type Redirects, redirectLocation, redirectsFor, trimSlashes } from '../lib/redirects';
 import { rewritesFor } from '../lib/rewrites';
 import { COOKIE_NAME, cookieValues, setCookieHeader, signCookie, verifyCookie } from './cookie';
 import { forbiddenPage, indexPage, loginPage, notFoundPage } from './pages';
@@ -31,43 +33,6 @@ const CACHE_PUBLIC = 'public, max-age=300';
 const CACHE_INDEX = 'public, max-age=60';
 const CACHE_PRIVATE = 'private, no-store';
 const CACHE_NONE = 'no-store';
-
-const CONTENT_TYPES: Record<string, string> = {
-  html: 'text/html; charset=utf-8',
-  htm: 'text/html; charset=utf-8',
-  css: 'text/css; charset=utf-8',
-  js: 'text/javascript; charset=utf-8',
-  mjs: 'text/javascript; charset=utf-8',
-  json: 'application/json',
-  map: 'application/json',
-  txt: 'text/plain; charset=utf-8',
-  md: 'text/markdown; charset=utf-8',
-  csv: 'text/csv; charset=utf-8',
-  xml: 'application/xml',
-  svg: 'image/svg+xml',
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  webp: 'image/webp',
-  avif: 'image/avif',
-  ico: 'image/x-icon',
-  pdf: 'application/pdf',
-  woff: 'font/woff',
-  woff2: 'font/woff2',
-  ttf: 'font/ttf',
-  otf: 'font/otf',
-  mp4: 'video/mp4',
-  webm: 'video/webm',
-  mp3: 'audio/mpeg',
-  wasm: 'application/wasm',
-};
-
-function contentTypeFor(key: string, stored: string | undefined): string {
-  if (stored) return stored;
-  const ext = /\.([a-z0-9]+)$/i.exec(key)?.[1]?.toLowerCase();
-  return (ext && CONTENT_TYPES[ext]) || 'application/octet-stream';
-}
 
 function isHtml(contentType: string | null): boolean {
   return contentType !== null && /^text\/html\b/i.test(contentType);
@@ -189,7 +154,7 @@ async function serveObject(
     return notFound();
   }
 
-  const contentType = contentTypeFor(key, object.httpMetadata?.contentType);
+  const contentType = object.httpMetadata?.contentType || typeFromExtension(key) || 'application/octet-stream';
   const etag = responseEtag(object.httpEtag, isHtml(contentType) ? c.env.ANALYTICS_SNIPPET : undefined);
   const headers = new Headers({
     'Content-Type': contentType,
@@ -234,12 +199,15 @@ function exactRedirectFor(redirects: Redirects, url: URL, requestPath: RequestPa
   return redirectLocation(target, null, url.search);
 }
 
-/** Redirect target for a top-level slug, keeping the sub-path and query. */
+/**
+ * Redirect target for a top-level slug, keeping the sub-path and query. A
+ * target on this host inside the slug is skipped, as in exactRedirectFor.
+ */
 function redirectFor(redirects: Redirects, url: URL, path: RequestPath): string | null {
   const slug = path.decoded[0];
   if (slug === undefined) return null;
   const target = redirects.slugs.get(slug);
-  if (target === undefined || pointsAt(target, url, `/${slug}`)) return null;
+  if (target === undefined || pointsInsideSlug(target, url, slug)) return null;
   return redirectLocation(target, url.pathname.slice(1 + path.raw[0]!.length), url.search);
 }
 
@@ -330,6 +298,20 @@ function loginAttempt(c: Ctx, limiter: DurableObjectNamespace<LoginLimiter>): Pr
   return limiter.getByName(key, { locationHint: 'weur' }).attempt();
 }
 
+/**
+ * Largest login form accepted, in bytes. Cloudflare allows 128 KB of request
+ * headers, so no password set through X-Share-Password is longer. Percent-encoding
+ * at most triples it, and 16 KiB is left for the field name or multipart framing.
+ * (Bytes that are not UTF-8 are stored as U+FFFD, which takes nine in the form:
+ * only a password with tens of thousands of them would not fit.)
+ */
+const MAX_LOGIN_BYTES = (3 * 128 + 16) * 1024;
+
+const limitLoginBody = bodyLimit({
+  maxSize: MAX_LOGIN_BYTES,
+  onError: (c) => htmlResponse(loginPage(loginFormAction(c), 'too-long'), 413),
+});
+
 async function securedLogin(c: Ctx, segments: string[], trailingSlash: boolean): Promise<Response> {
   const parts = slugAndPath(SECURED, segments, trailingSlash);
   if (!parts) return notFound();
@@ -354,6 +336,10 @@ async function securedLogin(c: Ctx, segments: string[], trailingSlash: boolean):
 
   let password: unknown;
   try {
+    // Not middleware on the route: here the limiter has already counted the
+    // attempt, so an oversized one costs the client the same as any other.
+    const tooLarge = await limitLoginBody(c, async () => {});
+    if (tooLarge) return tooLarge;
     password = (await c.req.parseBody()).password;
   } catch {
     password = undefined;

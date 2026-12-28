@@ -51,6 +51,7 @@ describe('validateSlug', () => {
     'a.b',
     'café',
     'a%2fb',
+    'a\nb',
   ])('rejects %j', (slug) => {
     expect(validateSlug(PUBLIC, slug).ok).toBe(false);
     expect(validateSlug(ACME, slug).ok).toBe(false);
@@ -113,7 +114,7 @@ describe('validatePath', () => {
     expect(validatePath(path).ok).toBe(true);
   });
 
-  it.each(['/index.html', '../x', 'a/../b', './a', 'a//b', 'a\\b', 'a\nb', '//', '/'])('rejects %j', (path) => {
+  it.each(['/index.html', '../x', 'a/../b', './a', 'a//b', 'a\\b', 'a\nb', 'a\0b', 'a\x7fb', '//', '/'])('rejects %j', (path) => {
     expect(validatePath(path).ok).toBe(false);
   });
 });
@@ -179,7 +180,10 @@ describe('metadata', () => {
     expect(parseCustomMetadata({})).toBeNull();
     expect(parseCustomMetadata({ ...base, visibility: 'private' })).toBeNull();
     expect(parseCustomMetadata({ ...base, listed: 'yes' })).toBeNull();
-    expect(parseCustomMetadata({ ...base, created: 'yesterday' })).toBeNull();
+    for (const time of ['yesterday', '2026-99-99T12:00:00Z', 'Oct 24, 2026']) {
+      expect(parseCustomMetadata({ ...base, created: time }), time).toBeNull();
+      expect(parseCustomMetadata({ ...base, updated: time }), time).toBeNull();
+    }
     const { updated: _updated, ...noUpdated } = base;
     expect(parseCustomMetadata(noUpdated)).toBeNull();
     // A secured artifact without a password hash must not be served.
@@ -277,6 +281,8 @@ describe('R2 helpers', () => {
     await putArtifactIndex(env.BUCKET, 'delta', 'd', meta(gated('example')));
     // Gated metadata under the wrong gate is not an artifact.
     await env.BUCKET.put('gated/example/wrong/index.html', 'w', { customMetadata: toCustomMetadata(meta(gated('acme'))) });
+    // Nor is a page at a key no public slug can have.
+    await env.BUCKET.put('two/parts/index.html', 'x', { customMetadata: toCustomMetadata(meta()) });
     await env.BUCKET.put('robots.txt', 'User-agent: *\nDisallow: /');
     await env.BUCKET.put('orphan/index.html', 'no metadata');
   }
@@ -297,24 +303,30 @@ describe('R2 helpers', () => {
     expect(alpha).toMatchObject({ key: 'alpha/index.html', size: 1, meta: { listed: true } });
   });
 
-  it('lists by visibility and slug prefix', async () => {
+  it('lists by scope', async () => {
     await seed();
-    const slugs = async (scope: Scope, prefix?: string) =>
-      (await listArtifacts(env.BUCKET, scope, prefix)).map((a) => a.slug);
+    const slugs = async (scope: Scope) => (await listArtifacts(env.BUCKET, scope)).map((a) => a.slug);
     expect(await slugs(PUBLIC)).toEqual(['alpha']);
     expect(await slugs(SECURED)).toEqual(['beta']);
     expect(await slugs(ACME)).toEqual(['gamma', 'pr', 'pr/some-repo/123']);
-    expect(await slugs(ACME, 'pr/')).toEqual(['pr/some-repo/123']);
     expect(await slugs(EXAMPLE)).toEqual(['delta']);
     expect(await slugs(gatedScope('other'))).toEqual([]);
-    expect(await slugs(PUBLIC, 'al')).toEqual(['alpha']);
   });
 
   it('follows pagination', async () => {
-    for (let i = 0; i < 1005; i++) {
+    for (let i = 0; i < 5; i++) {
       await env.BUCKET.put(`many/f${i}.txt`, '');
     }
     await putArtifactIndex(env.BUCKET, 'zz-last', 'z', meta());
-    expect((await listArtifacts(env.BUCKET, PUBLIC)).map((a) => a.slug)).toEqual(['zz-last']);
+    // Real R2 with a tiny page size, so a few objects span several pages.
+    let pages = 0;
+    const bucket = {
+      list: (options?: R2ListOptions) => {
+        pages++;
+        return env.BUCKET.list({ ...options, limit: 2 });
+      },
+    } as unknown as R2Bucket;
+    expect((await listArtifacts(bucket, PUBLIC)).map((a) => a.slug)).toEqual(['zz-last']);
+    expect(pages).toBeGreaterThan(1);
   });
 });

@@ -16,4 +16,8 @@ export default defineConfig({
       },
     }),
   ],
+  test: {
+    // v8 coverage does not work in workerd.
+    coverage: { provider: 'istanbul', include: ['src/**'] },
+  },
 });

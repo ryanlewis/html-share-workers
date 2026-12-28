@@ -3,9 +3,10 @@
  *
  * Value: <expiry>.<signature>, where expiry is Unix seconds and signature is
  * base64url HMAC-SHA256 (COOKIE_SECRET) over the slug, the expiry and a
- * SHA-256 fingerprint of the artifact's current pwhash. A new password (or a
- * re-upload, which salts afresh) changes the fingerprint and so invalidates
- * every cookie issued before it.
+ * SHA-256 fingerprint of the artifact's current pwhash. Setting a password,
+ * even the same one again (each hash has a new salt), changes the fingerprint
+ * and so invalidates every cookie issued before it. A replace that keeps the
+ * password keeps the hash, so its cookies stay valid.
  */
 
 export const COOKIE_NAME = 'share_auth';

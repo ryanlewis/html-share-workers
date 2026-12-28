@@ -31,6 +31,11 @@ describe('signCookie / verifyCookie', () => {
     expect(await verifyCookie(SECRET, 'deck', HASH, later, NOW)).toBe(false);
   });
 
+  it('rejects a cookie whose slug and expiry are split at another place', async () => {
+    const [expiry, signature] = (await signCookie(SECRET, 'deck1', HASH, NOW)).split('.');
+    expect(await verifyCookie(SECRET, 'deck', HASH, `1${expiry}.${signature}`, NOW)).toBe(false);
+  });
+
   it.each(['', 'ok', '123', '123.', '.abc', 'abc.def', '0.abc', '123.a+b', '1800604800.@@@', '99999999999999.abc'])(
     'rejects malformed value %j',
     async (value) => {
@@ -49,12 +54,9 @@ describe('cookieValues', () => {
 
 describe('setCookieHeader', () => {
   it('scopes the cookie to the slug and sets the security attributes', () => {
-    const header = setCookieHeader('deck', 'v');
-    expect(header).toContain('share_auth=v');
-    expect(header).toContain('Path=/_/deck/');
-    expect(header).toContain('HttpOnly');
-    expect(header).toContain('Secure');
-    expect(header).toContain('SameSite=Lax');
-    expect(header).toContain(`Max-Age=${7 * 24 * 60 * 60}`);
+    const [pair, ...attributes] = setCookieHeader('deck', 'v').split('; ');
+    expect(pair).toBe('share_auth=v');
+    // The whole set, so an added Domain or a wider Path fails too.
+    expect(attributes.sort()).toEqual(['HttpOnly', 'Max-Age=604800', 'Path=/_/deck/', 'SameSite=Lax', 'Secure']);
   });
 });

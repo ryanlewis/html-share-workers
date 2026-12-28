@@ -73,11 +73,12 @@ export function indexPage(artifacts: readonly ArtifactSummary[]): string {
   );
 }
 
-export type LoginError = 'wrong' | 'limited';
+export type LoginError = 'wrong' | 'limited' | 'too-long';
 
 const LOGIN_ERROR: Record<LoginError, string> = {
   wrong: 'Wrong password.',
   limited: 'Too many attempts. Wait a minute and try again.',
+  'too-long': 'That is too long to be the password.',
 };
 
 export function loginPage(action: string, error?: LoginError): string {

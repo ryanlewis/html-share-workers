@@ -88,7 +88,7 @@ describe('auth', () => {
     expect(await res.json()).toEqual({ error: 'missing or invalid bearer token' });
   });
 
-  it.each(['wrong-token', 'test-token-and-more', 'test-toke', ''])('rejects token %j', async (token) => {
+  it.each(['wrong-token', 'TEST-TOKEN', 'test-token-and-more', 'test-toke', ''])('rejects token %j', async (token) => {
     expect((await call('/artifacts', {}, token)).status).toBe(401);
   });
 
@@ -99,6 +99,8 @@ describe('auth', () => {
 
   it('accepts the right token', async () => {
     expect((await call('/artifacts')).status).toBe(200);
+    const lowercase = await exports.default.fetch(`${BASE}/artifacts`, { headers: { Authorization: `bearer  ${TOKEN}` } });
+    expect(lowercase.status).toBe(200);
   });
 
   it('rejects a revoked machine while others still work', async () => {
@@ -118,6 +120,17 @@ describe('auth', () => {
     expect((await readArtifactMeta(env.BUCKET, PUBLIC, 'by-machine'))?.uploadedBy).toBe('testmachine');
   });
 
+  it('records the machine that replaced an artifact, not the first one', async () => {
+    await putHtml('/artifacts/public/by-machine');
+    const request = new Request(`${BASE}/artifacts/public/by-machine?overwrite=true`, {
+      method: 'PUT',
+      body: HTML,
+      headers: { Authorization: 'Bearer other-token', 'Content-Type': 'text/html' },
+    });
+    const res = await app.fetch(request, { ...env, TOKEN_OTHER: 'other-token' } as Env);
+    expect(await res.json()).toMatchObject({ uploadedBy: 'other' });
+  });
+
   it('rejects PUT and DELETE without a token and writes nothing', async () => {
     const put = await exports.default.fetch(`${BASE}/artifacts/public/x`, {
       method: 'PUT',
@@ -134,7 +147,7 @@ describe('auth', () => {
 });
 
 describe('routing', () => {
-  it.each(['/', '/nope', '/artifacts/public', '/artifactsx'])('returns JSON 404 for unknown path %s', async (path) => {
+  it.each(['', '/', '/nope', '/artifacts/public', '/artifactsx'])('returns JSON 404 for unknown path %s', async (path) => {
     const res = await call(path);
     expect(res.status).toBe(404);
     expect(res.headers.get('content-type')).toContain('application/json');
@@ -222,6 +235,11 @@ describe('PUT', () => {
     expect(await readArtifactMeta(env.BUCKET, PUBLIC, 'h')).toMatchObject({ listed: true, title: 'Head' });
   });
 
+  it('prefers the query to the header', async () => {
+    const res = await putHtml('/artifacts/public/q?title=Query&listed=false', HTML, { 'X-Share-Title': 'Head', 'X-Share-Listed': '1' });
+    expect(await res.json()).toMatchObject({ title: 'Query', listed: false });
+  });
+
   it('rejects a bad listed value and an over-long title without touching the old artifact', async () => {
     await putHtml('/artifacts/public/keep');
     expect((await putHtml('/artifacts/public/keep?overwrite=true&listed=maybe')).status).toBe(400);
@@ -271,6 +289,20 @@ describe('multipart', () => {
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error });
     expect(await keys()).toEqual([]);
+  });
+
+  it.each([
+    ['app.js', 'application/x-part', 'text/javascript; charset=utf-8'],
+    ['data.bin', 'application/x-part', 'application/x-part'],
+    ['data.bin', '', 'application/octet-stream'],
+    ['x.constructor', 'application/x-part', 'application/x-part'],
+    ['x.constructor', '', 'application/octet-stream'],
+  ])('stores %s sent as %j with type %s', async (name, partType, stored) => {
+    const form = new FormData();
+    form.append('index.html', new File([HTML], 'index.html'));
+    form.append(name, new File(['x'], name, { type: partType }));
+    expect((await call('/artifacts/public/types', { method: 'PUT', body: form })).status).toBe(201);
+    expect((await env.BUCKET.head(`types/${name}`))?.httpMetadata?.contentType).toBe(stored);
   });
 
   it('rejects text fields and duplicate paths', async () => {
@@ -394,6 +426,20 @@ describe('slug lock', () => {
   it('takes over a lock that has expired', async () => {
     expect(await acquireSlugLock(env.BUCKET, PUBLIC, 'site', Date.now() - LOCK_TTL_MS - 1)).not.toBeNull();
     expect((await putHtml('/artifacts/public/site')).status).toBe(201);
+  });
+
+  it('holds a lock until its expiry, and takes over one with no expiry', async () => {
+    const now = Date.now();
+    expect(await acquireSlugLock(env.BUCKET, PUBLIC, 'site', now)).not.toBeNull();
+    expect(await acquireSlugLock(env.BUCKET, PUBLIC, 'site', now + LOCK_TTL_MS - 1)).toBeNull();
+    expect(await acquireSlugLock(env.BUCKET, PUBLIC, 'site', now + LOCK_TTL_MS)).not.toBeNull();
+    await env.BUCKET.put(lockKey(PUBLIC, 'broken'), 'x');
+    expect(await acquireSlugLock(env.BUCKET, PUBLIC, 'broken')).not.toBeNull();
+  });
+
+  it('counts a lock released between the put and the look at it as held', async () => {
+    const bucket = { put: async () => null, head: async () => null } as unknown as R2Bucket;
+    expect(await acquireSlugLock(bucket, PUBLIC, 'site')).toBeNull();
   });
 
   it('lets only one of two requests take over an expired lock', async () => {
@@ -601,6 +647,14 @@ describe('secured', () => {
     }
   });
 
+  it('puts the password fields after the artifact fields', async () => {
+    const fields = ['url', 'visibility', 'slug', 'created', 'updated', 'listed', 'title', 'uploadedBy'];
+    const first = await (await putHtml('/artifacts/secured/s?title=T')).json<object>();
+    expect(Object.keys(first)).toEqual([...fields, 'password']);
+    const second = await (await putHtml('/artifacts/secured/s?overwrite=true')).json<object>();
+    expect(Object.keys(second)).toEqual([...fields, 'passwordUnchanged']);
+  });
+
   it('uses the X-Share-Password header and does not echo it', async () => {
     const res = await putHtml('/artifacts/secured/s', HTML, { 'X-Share-Password': 'hunter2' });
     const body = await res.json<Record<string, string>>();
@@ -731,6 +785,98 @@ describe('replace keeps title and listed', () => {
   });
 });
 
+describe('PUT with several problems', () => {
+  const LISTED = 'listed must be true or false';
+  const REGENERATE = 'regenerate must be true or false';
+  const PASSWORD_SCOPE = 'X-Share-Password is only for secured artifacts';
+  const PASSWORD_EMPTY = 'X-Share-Password is empty';
+  const REGENERATE_SCOPE = 'regenerate is only for secured artifacts';
+  const COMBINED = 'regenerate and X-Share-Password cannot be combined';
+  const OVERWRITE = 'overwrite must be true or false';
+
+  // Each row has the problem it reports and at least the next one checked.
+  it.each<[string, string, Record<string, string>, string]>([
+    ['public/x', '?listed=maybe&regenerate=&overwrite=', { 'X-Share-Password': '' }, LISTED],
+    ['public/x', '?regenerate=&overwrite=', { 'X-Share-Password': '' }, REGENERATE],
+    ['public/x', '?regenerate=maybe&overwrite=', { 'X-Share-Password': '' }, REGENERATE],
+    ['public/x', '?regenerate=true&overwrite=', { 'X-Share-Password': '' }, PASSWORD_SCOPE],
+    ['secured/x', '?regenerate=true&overwrite=', { 'X-Share-Password': '' }, PASSWORD_EMPTY],
+    ['public/x', '?regenerate=true&overwrite=', {}, REGENERATE_SCOPE],
+    ['secured/x', '?regenerate=true&overwrite=', { 'X-Share-Password': 'x' }, COMBINED],
+    ['public/x', '?overwrite=', { 'Content-Type': 'text/plain' }, OVERWRITE],
+    ['public/x', '?overwrite=maybe', { 'Content-Type': 'text/plain' }, OVERWRITE],
+  ])('reports the first one for %s%s %j', async (path, query, headers, error) => {
+    const res = await putHtml(`/artifacts/${path}${query}`, HTML, headers);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error });
+  });
+
+  it('reports a bad body before a held lock, so the body is read without holding it', async () => {
+    expect(await acquireSlugLock(env.BUCKET, PUBLIC, 'site')).not.toBeNull();
+    expect((await putHtml('/artifacts/public/site', HTML, { 'Content-Type': 'text/plain' })).status).toBe(415);
+  });
+
+  it('reports nesting before an existing artifact, and that before a bad title', async () => {
+    // Nesting is refused on upload, but migrated content could already have it.
+    const now = new Date().toISOString();
+    const meta = { visibility: 'gated' as const, gate: 'acme', created: now, updated: now, listed: false };
+    await putArtifactIndex(env.BUCKET, 'pr', HTML, meta);
+    await putArtifactIndex(env.BUCKET, 'pr/inner', HTML, meta);
+    const nested = await putHtml('/artifacts/acme/pr/inner');
+    expect(await nested.json()).toEqual({ error: '"pr/inner" would sit inside the existing artifact "pr"' });
+
+    await putHtml('/artifacts/public/site');
+    expect((await putHtml(`/artifacts/public/site?title=${'t'.repeat(201)}`)).status).toBe(409);
+  });
+});
+
+describe('PUT bucket calls', () => {
+  /** A bucket that records each call as "<method> <key or keys>". */
+  function recording(calls: string[]): R2Bucket {
+    return new Proxy(env.BUCKET, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (typeof value !== 'function') return value;
+        return (first: string | string[] | R2ListOptions, ...rest: unknown[]) => {
+          const what = typeof first === 'object' && 'prefix' in first ? first.prefix : [first].flat().join(' ');
+          calls.push(`${String(prop)} ${what}`);
+          return value.call(target, first, ...rest);
+        };
+      },
+    });
+  }
+
+  it('writes assets, then index.html, then deletes stale files, all while holding the lock', async () => {
+    await putForm('/artifacts/public/site', { 'index.html': HTML, 'old.js': 'x', 'kept.js': 'x' });
+    const calls: string[] = [];
+    const body = new FormData();
+    for (const name of ['index.html', 'kept.js', 'new.js']) body.append(name, new File(['v2'], name));
+    const request = new Request(`${BASE}/artifacts/public/site?overwrite=true`, {
+      method: 'PUT',
+      body,
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    expect((await app.fetch(request, { ...env, BUCKET: recording(calls) } as Env)).status).toBe(200);
+    expect(calls[0]).toBe('put .locks/site');
+    expect(calls.at(-1)).toBe('delete .locks/site');
+    // index.html after the assets, so a new artifact only exists once it is
+    // complete; deletes last, so a failed upload leaves the old artifact.
+    expect(calls.slice(1, -1).filter((call) => /^(put|delete) /.test(call))).toEqual([
+      'put site/kept.js',
+      'put site/new.js',
+      'put site/index.html',
+      'delete site/old.js',
+    ]);
+  });
+
+  it('writes no assets when the title is too long', async () => {
+    const res = await putForm(`/artifacts/public/site?title=${'t'.repeat(201)}`, { 'index.html': HTML, 'a.js': 'x' });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'title is longer than 200 characters' });
+    expect(await keys()).toEqual([]);
+  });
+});
+
 describe('GET, list and DELETE', () => {
   it('reports whether an artifact exists', async () => {
     expect((await call('/artifacts/public/none')).status).toBe(404);
@@ -807,6 +953,62 @@ describe('GET, list and DELETE', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ url: 'https://share.rlew.io/acme/pr/', visibility: 'gated', gate: 'acme' });
     expect(await keys()).toEqual(['gated/acme/pr/inner/asset.js', 'gated/acme/pr/inner/index.html']);
+  });
+
+  it.each(['assets', 'assets/deep'])('does not delete the sub-folder %s of an enclosing artifact', async (folder) => {
+    await putForm('/artifacts/acme/pr/smoke', { 'index.html': HTML, 'assets/app.js': 'js', 'assets/deep/a.css': 'css' });
+    const before = await keys();
+
+    const res = await call(`/artifacts/acme/pr/smoke/${folder}`, { method: 'DELETE' });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: 'artifact not found' });
+    expect(await keys()).toEqual(before);
+  });
+
+  it('deletes the leftovers of a failed gated upload that no artifact encloses', async () => {
+    await env.BUCKET.put('gated/acme/pr/half/assets/app.js', 'js');
+    const res = await call('/artifacts/acme/pr/half', { method: 'DELETE' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ deleted: true, objects: 1 });
+    expect(await keys()).toEqual([]);
+  });
+
+  it('deletes a real artifact nested inside another, and only that one', async () => {
+    // Uploads refuse nesting, so write the inner one straight to the bucket.
+    await putForm('/artifacts/acme/pr', { 'index.html': HTML, 'app.js': 'js' });
+    const before = await keys();
+    const now = new Date().toISOString();
+    await putArtifactIndex(env.BUCKET, 'pr/inner', HTML, { visibility: 'gated', gate: 'acme', created: now, updated: now, listed: false });
+
+    expect((await call('/artifacts/acme/pr/inner', { method: 'DELETE' })).status).toBe(200);
+    expect(await keys()).toEqual(before);
+  });
+
+  it('can retry a failed delete of an artifact nested inside another', async () => {
+    await putHtml('/artifacts/acme/pr');
+    const now = new Date().toISOString();
+    await putArtifactIndex(env.BUCKET, 'pr/inner', HTML, { visibility: 'gated', gate: 'acme', created: now, updated: now, listed: false });
+    await env.BUCKET.put('gated/acme/pr/inner/y.js', 'y');
+    await env.BUCKET.put('gated/acme/pr/inner/z.js', 'z');
+    // R2 batch deletes are not atomic: this one fails after the first key.
+    const failing = new Proxy(env.BUCKET, {
+      get(target, prop) {
+        if (prop === 'delete') {
+          return async (batch: string | string[]) => {
+            if (typeof batch === 'string') return target.delete(batch);
+            await target.delete(batch[0]!);
+            throw new Error('R2 is down');
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const request = new Request(`${BASE}/artifacts/acme/pr/inner`, { method: 'DELETE', headers: { Authorization: `Bearer ${TOKEN}` } });
+    expect((await app.fetch(request, { ...env, BUCKET: failing } as Env)).status).toBe(500);
+
+    expect((await call('/artifacts/acme/pr/inner', { method: 'DELETE' })).status).toBe(200);
+    expect(await keys()).toEqual(['gated/acme/pr/index.html']);
   });
 
   it('deletes within one gate only', async () => {

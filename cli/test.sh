@@ -119,6 +119,9 @@ check "old password still logs in after a kept replace" ok "^303$" printf '%s' "
 check "--pw sets a new password" ok "^Password: fresh-one$" "$CLI" "$PAGE" smoke-keep --pw fresh-one --force
 check "--new-pw generates a new password" ok "^Password: [A-Za-z0-9_-]{24}$" "$CLI" "$PAGE" smoke-keep --new-pw --force
 refute "--new-pw changed the password" "$KEEP_PW" "$OUT"
+check "non-ASCII --pw" ok "^Password: pässwörd$" "$CLI" "$PAGE" smoke-keep --pw 'pässwörd' --force
+LOGIN="$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: share.rlew.io' --data-urlencode "password=pässwörd" "$URL/_/smoke-keep/")"
+check "non-ASCII password logs in" ok "^303$" printf '%s' "$LOGIN"
 check "--unlisted and --title '' change them" ok "^Password: unchanged$" "$CLI" "$PAGE" smoke-keep --secured --unlisted --title '' --force
 GET_KEEP="$(curl -s -H 'Authorization: Bearer smoke-token' "$URL/api/artifacts/secured/smoke-keep")"
 check "unlisted and title cleared" ok '"listed":false,"uploadedBy"' printf '%s' "$GET_KEEP"
@@ -141,8 +144,26 @@ check "directory without index.html" fail "has no index.html" "$CLI" "$TMP/noind
 check "bad slug rejected locally" fail "slug must be lowercase" "$CLI" "$PAGE" Bad_Slug
 check "reserved slug rejected by the server" fail 'public slug "api" is reserved' "$CLI" "$PAGE" api
 check "line break in --pw" fail "line break" "$CLI" "$PAGE" x --pw $'a\noutput = x'
+check "--pw with a leading space" fail "starts or ends with whitespace" "$CLI" "$PAGE" smoke-space --pw ' x'
+check "--pw with a trailing tab" fail "starts or ends with whitespace" "$CLI" "$PAGE" smoke-space2 --pw $'x\t'
+check "--pw of only spaces" fail "starts or ends with whitespace" "$CLI" "$PAGE" smoke-space3 --pw '  '
 check "line break in token" fail "line break" env HTMLSHARE_TOKEN=$'smoke-token\nx' "$CLI" ls
 check "--secured with --gate" fail "cannot be combined" "$CLI" "$PAGE" x --secured --gate acme
+
+check "file and slug after --" ok "^URL: https://share.rlew.io/smoke-dash/$" "$CLI" -- "$PAGE" smoke-dash
+check "slug after --" fail 'slug "smoke-dash" already exists' "$CLI" "$PAGE" -- smoke-dash
+check "third argument after --" fail "unexpected argument: --force" "$CLI" "$PAGE" -- smoke-dash --force
+cp "$PAGE" "$TMP/-"
+cp -R "$SITE" "$TMP/-site"
+cd "$TMP"
+check "file named - after --" ok "^URL: https://share.rlew.io/smoke-dash/$" "$CLI" --force -- - smoke-dash
+check "file named - is served" ok "<p>page</p>" curl -s -H 'Host: share.rlew.io' "$URL/smoke-dash/"
+check "directory starting with - after --" ok "^Uploading 3 files" "$CLI" --force -- -site smoke-dash
+mkdir -p "$TMP/elsewhere/site"
+echo x >"$TMP/elsewhere/site/other.js"
+check "CDPATH does not redirect a directory upload" ok "^Uploading 3 files" env CDPATH="$TMP/elsewhere" "$CLI" site smoke-dash --force
+cd "$ROOT"
+check "rm after -- uploads" ok "Deleted" "$CLI" rm smoke-dash
 
 check "ls lists everything" ok "smoke-page/.*_/smoke-secret/|acme/pr/smoke/" "$CLI" ls
 check "ls includes the gated title" ok "acme/pr/smoke/.*listed.*Q1 déck & more" printf '%s' "$OUT"
@@ -156,6 +177,12 @@ check "rm again is not found" fail "artifact not found" "$CLI" rm smoke-page
 check "rm gated" ok "^Deleted: https://share.rlew.io/acme/pr/smoke/$" "$CLI" rm pr/smoke --gate acme
 check "rm gated leaves the other gate" ok "^https://share.rlew.io/example/pr/smoke/" "$CLI" ls --gate example
 check "rm the other gate" ok "^Deleted: https://share.rlew.io/example/pr/smoke/$" "$CLI" rm pr/smoke --gate example
+# A PATH with everything the CLI needs except jq.
+mkdir "$TMP/nojq"
+for tool in bash cat curl grep mktemp rm sed; do ln -s "$(command -v "$tool")" "$TMP/nojq/$tool"; done
+NOJQ_LS='out="$("$0" ls "$@")" && printf "[%s]" "$out"'
+check "ls without jq" ok "https://share.rlew.io/_/smoke-pw/" env PATH="$TMP/nojq" bash -c "$NOJQ_LS" "$CLI"
+check "empty ls without jq" ok "^\[\]$" env PATH="$TMP/nojq" bash -c "$NOJQ_LS" "$CLI" --gate example
 check "rm secured" ok "Deleted" "$CLI" rm smoke-secret --secured
 check "rm random slug" ok "Deleted" "$CLI" rm "$(basename "$RANDOM_URL")"
 check "ls after rm" ok "^https://share.rlew.io/_/smoke-pw/" "$CLI" ls

@@ -52,6 +52,8 @@ function parseIPv6(text: string): bigint | null {
   if (halves.length > 2) return null;
   let hextets: bigint[];
   if (halves.length === 2) {
+    // An IPv4 part is only valid as the last 32 bits, so never before "::".
+    if (halves[0]!.includes('.')) return null;
     const head = parseHextets(halves[0]!);
     const tail = parseHextets(halves[1]!);
     if (!head || !tail) return null;
@@ -120,19 +122,6 @@ export function parseCidr(text: string): Cidr | null {
     return { family: 4, network: (value - V4_MAPPED_PREFIX) & mask(4, v4prefix), prefix: v4prefix };
   }
   return { family, network: value & mask(family, prefix), prefix };
-}
-
-/**
- * Parses an allowlist of CIDRs separated by commas, newlines or other
- * whitespace. Malformed entries are dropped, so they allow nothing.
- */
-export function parseAllowlist(text: string | undefined): Cidr[] {
-  if (!text) return [];
-  return text
-    .split(/[\s,]+/)
-    .filter((entry) => entry !== '')
-    .map(parseCidr)
-    .filter((cidr): cidr is Cidr => cidr !== null);
 }
 
 /**

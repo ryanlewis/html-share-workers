@@ -51,17 +51,36 @@ function nextClientIp(): string {
   return `203.0.113.${loginClient % 256}`;
 }
 
-function login(slug: string, password: string, path = `/_/${slug}/`, ip = nextClientIp(), overrides: Partial<Env> = {}): Promise<Response> {
+/** Posts a login form body as it is. `headers` can replace the client IP and content type. */
+function postLogin(path: string, body: BodyInit, headers: Record<string, string> = {}, overrides: Partial<Env> = {}): Promise<Response> {
   return fetchPath(
     path,
     {
       method: 'POST',
-      body: new URLSearchParams({ password }),
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': ip },
+      body,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': nextClientIp(), ...headers },
       redirect: 'manual',
     },
     overrides,
   );
+}
+
+function login(slug: string, password: string, path = `/_/${slug}/`, ip = nextClientIp(), overrides: Partial<Env> = {}): Promise<Response> {
+  return postLogin(path, new URLSearchParams({ password }), { 'CF-Connecting-IP': ip }, overrides);
+}
+
+const limiterFor = (key: string) => env.LOGIN_LIMIT!.getByName(key);
+
+/** The count in a client key's current window, or undefined if it holds none. */
+function countFor(key: string): Promise<number | undefined> {
+  return runInDurableObject(limiterFor(key), (_limiter: LoginLimiter, state) => state.storage.kv.get<{ count: number }>('window')?.count);
+}
+
+/** Sets a client key's window, opened `ageMs` ago. */
+function setWindow(key: string, count: number, ageMs = 0): Promise<void> {
+  return runInDurableObject(limiterFor(key), (_limiter: LoginLimiter, state) => {
+    state.storage.kv.put('window', { start: Date.now() - ageMs, count });
+  });
 }
 
 beforeEach(clearBucket);
@@ -92,15 +111,26 @@ describe('public artifacts', () => {
 
   it('serves a sub-folder index.html and redirects the folder without a slash', async () => {
     expect(await (await fetchPath('/deck/sub/')).text()).toBe('<p>sub</p>');
-    const res = await fetchPath('/deck/sub', { redirect: 'manual' });
+    const res = await fetchPath('/deck/sub?x=1', { redirect: 'manual' });
     expect(res.status).toBe(308);
-    expect(res.headers.get('Location')).toBe('/deck/sub/');
+    expect(res.headers.get('Location')).toBe('/deck/sub/?x=1');
   });
 
   it('takes the content type from httpMetadata, then the extension', async () => {
     expect((await fetchPath('/deck/app.js')).headers.get('Content-Type')).toBe('text/javascript; charset=utf-8');
     expect((await fetchPath('/deck/logo.png')).headers.get('Content-Type')).toBe('image/png');
     expect((await fetchPath('/deck/data.bin')).headers.get('Content-Type')).toBe('application/x-custom');
+  });
+
+  it.each([
+    ['app.mjs', 'application/x-custom', 'application/x-custom'],
+    ['data.raw', undefined, 'application/octet-stream'],
+    ['x.constructor', undefined, 'application/octet-stream'],
+  ])('serves %s stored with type %s as %s', async (name, contentType, served) => {
+    await env.BUCKET.put(`deck/${name}`, 'x', { httpMetadata: { contentType } });
+    const res = await fetchPath(`/deck/${name}`);
+    expect(res.headers.get('Content-Type')).toBe(served);
+    await res.body?.cancel();
   });
 
   it('answers If-None-Match with 304', async () => {
@@ -113,6 +143,7 @@ describe('public artifacts', () => {
     expect(await res.text()).toBe('');
     const weak = await fetchPath('/deck/app.js', { headers: { 'If-None-Match': `"nope", W/${etag}` } });
     expect(weak.status).toBe(304);
+    expect((await fetchPath('/deck/app.js', { headers: { 'If-None-Match': '*' } })).status).toBe(304);
     const other = await fetchPath('/deck/app.js', { headers: { 'If-None-Match': '"nope"' } });
     expect(other.status).toBe(200);
     await other.body?.cancel();
@@ -127,7 +158,10 @@ describe('public artifacts', () => {
   });
 
   it('serves a 404 page for misses', async () => {
-    for (const path of ['/nope/', '/deck/missing.js', '/Deck/', '/deck/a%2Fb', '/deck/%ZZ', '/assets/style.css']) {
+    const paths = ['/nope/', '/deck/missing.js', '/Deck/', '/deck/sub%2Findex.html', '/deck/%ZZ', '/deck/a%5Cb', '/assets/style.css'];
+    // A valid key on its own, but over R2's limit in its folder form.
+    paths.push(`/deck/${'a'.repeat(1015)}`);
+    for (const path of paths) {
       const res = await fetchPath(path);
       expect(res.status, path).toBe(404);
       expect(res.headers.get('Content-Type'), path).toContain('text/html');
@@ -141,8 +175,78 @@ describe('public artifacts', () => {
   });
 
   it('refuses other methods', async () => {
-    expect((await fetchPath('/deck/', { method: 'PUT', body: 'x' })).status).toBe(405);
-    expect((await fetchPath('/deck/', { method: 'POST', body: 'x' })).status).toBe(405);
+    for (const method of ['PUT', 'POST']) {
+      const res = await fetchPath('/deck/', { method, body: 'x' });
+      expect(res.status).toBe(405);
+      expect(res.headers.get('Allow')).toBe('GET, HEAD');
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+    }
+  });
+});
+
+describe('response headers', () => {
+  let headers: Record<string, string>;
+
+  /** GET and HEAD, from inside the acme gate and logged in to "locked". */
+  async function getAndHead(path: string, extra: Record<string, string> = {}): Promise<Response[]> {
+    const overrides = { REDIRECTS: '{"old":"/deck/"}' };
+    const responses = [];
+    for (const method of ['GET', 'HEAD']) {
+      const res = await fetchPath(path, { method, headers: { ...headers, ...extra }, redirect: 'manual' }, overrides);
+      await res.body?.cancel();
+      responses.push(res);
+    }
+    return responses;
+  }
+
+  beforeEach(async () => {
+    const pwhash = await hashPassword(PASSWORD, 1);
+    await putArtifactIndex(env.BUCKET, 'deck', '<p>deck</p>', meta('public'));
+    await putArtifactIndex(env.BUCKET, 'report', '<p>report</p>', gated('acme'));
+    await putArtifactIndex(env.BUCKET, 'locked', '<p>locked</p>', meta('secured', { pwhash }));
+    await putArtifactIndex(env.BUCKET, 'other', '<p>other</p>', meta('secured', { pwhash }));
+    for (const key of ['deck', 'gated/acme/report', '_/locked']) await env.BUCKET.put(`${key}/app.js`, 'js');
+    const cookie = await signCookie(env.COOKIE_SECRET, 'locked', pwhash);
+    headers = { 'CF-Connecting-IP': '192.0.2.10', Cookie: `share_auth=${cookie}` };
+  });
+
+  it.each([
+    ['/deck/', 'public, max-age=300'],
+    ['/deck/app.js', 'public, max-age=300'],
+    ['/acme/report/', 'private, no-store'],
+    ['/acme/report/app.js', 'private, no-store'],
+    ['/_/locked/', 'private, no-store'],
+    ['/_/locked/app.js', 'private, no-store'],
+  ])('serves the file at %s with Cache-Control "%s", nosniff and noindex, and 304s it', async (path, cacheControl) => {
+    for (const res of await getAndHead(path)) {
+      expect(res.status).toBe(200);
+      expect(res.headers.get('Cache-Control')).toBe(cacheControl);
+      expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+      expect(res.headers.get('X-Robots-Tag')).toBe('noindex');
+      const modified = res.headers.get('Last-Modified')!;
+      expect(modified).toBe(new Date(modified).toUTCString());
+      for (const same of await getAndHead(path, { 'If-None-Match': res.headers.get('ETag')! })) {
+        expect(same.status).toBe(304);
+        expect(same.headers.get('Cache-Control')).toBe(cacheControl);
+        expect(same.headers.get('X-Robots-Tag')).toBe('noindex');
+      }
+    }
+  });
+
+  it.each([
+    ['the index', '/', 200, 'public, max-age=60'],
+    ['robots.txt', '/robots.txt', 200, 'public, max-age=60'],
+    ['a miss', '/nope/', 404, 'no-store'],
+    ['a refused gate', '/example/report/', 403, 'no-store'],
+    ['a login form', '/_/other/', 401, 'no-store'],
+    ['a bare slug', '/deck', 308, 'no-store'],
+    ['a configured redirect', '/old/', 308, 'no-store'],
+  ])('answers %s with noindex and the right Cache-Control', async (_name, path, status, cacheControl) => {
+    for (const res of await getAndHead(path)) {
+      expect(res.status).toBe(status);
+      expect(res.headers.get('Cache-Control')).toBe(cacheControl);
+      expect(res.headers.get('X-Robots-Tag')).toBe('noindex');
+    }
   });
 });
 
@@ -150,13 +254,14 @@ describe('robots.txt', () => {
   it('disallows everything', async () => {
     const res = await fetchPath('/robots.txt');
     expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('text/plain; charset=utf-8');
     expect(await res.text()).toBe('User-agent: *\nDisallow: /\n');
   });
 });
 
 describe('generated index', () => {
   it('lists only listed artifacts, linking secured and gated without content', async () => {
-    await putArtifactIndex(env.BUCKET, 'shown', '<p>PUBLIC-BODY</p>', meta('public', { listed: true, title: 'Shown <b>deck</b>' }));
+    await putArtifactIndex(env.BUCKET, 'shown', '<p>PUBLIC-BODY</p>', meta('public', { listed: true, title: `Shown <b>"deck"</b> & 'co'` }));
     await putArtifactIndex(env.BUCKET, 'hidden', '<p>x</p>', meta('public', { listed: false, title: 'Hidden deck' }));
     const pwhash = await hashPassword(PASSWORD, 1);
     await putArtifactIndex(env.BUCKET, 'locked', '<p>SECRET-BODY</p>', meta('secured', { listed: true, pwhash, title: 'Locked' }));
@@ -164,7 +269,8 @@ describe('generated index', () => {
     await putArtifactIndex(env.BUCKET, 'ex', '<p>GATED-BODY</p>', gated('example', { listed: true }));
     // Its gate is not configured, so a link would not reach it.
     await putArtifactIndex(env.BUCKET, 'gone', '<p>x</p>', gated('removed', { listed: true, title: 'Removed gate' }));
-    // Shadowed by the acme gate.
+    // Only a public artifact is shadowed by the acme gate.
+    await putArtifactIndex(env.BUCKET, 'acme', '<p>SECRET-BODY</p>', meta('secured', { listed: true, pwhash }));
     await env.BUCKET.put('acme/index.html', 'x', { customMetadata: { visibility: 'public', created: NOW, updated: NOW, listed: 'true' } });
 
     const res = await fetchPath('/');
@@ -172,10 +278,12 @@ describe('generated index', () => {
     expect(res.headers.get('Content-Type')).toContain('text/html');
     const html = await res.text();
     expect(html).toContain('href="/shown/"');
-    expect(html).toContain('Shown &lt;b&gt;deck&lt;/b&gt;');
+    expect(html).toContain('Shown &lt;b&gt;&quot;deck&quot;&lt;/b&gt; &amp; &#39;co&#39;');
     expect(html).toContain('href="/_/locked/"');
     expect(html).toContain('href="/acme/pr/thing/1/"');
-    expect(html).toContain('href="/example/ex/"');
+    expect(html).toContain('href="/_/acme/"');
+    // With no title, the slug is the link text.
+    expect(html).toContain('href="/example/ex/">ex</a>');
     expect(html).not.toContain('Removed gate');
     expect(html).not.toContain('href="/acme/"');
     expect(html).not.toContain('acme only');
@@ -184,6 +292,18 @@ describe('generated index', () => {
     expect(html).not.toContain('BODY');
     expect(html).not.toContain(pwhash);
     expect(html).not.toContain('pbkdf2');
+  });
+
+  it('lists the most recently updated first, with that date, then by key', async () => {
+    const at = (created: string, updated: string) => ({ listed: true, created: `${created}T12:00:00Z`, updated: `${updated}T12:00:00Z` });
+    await putArtifactIndex(env.BUCKET, 'a-oldest', 'x', meta('public', at('2026-03-01', '2026-03-02')));
+    await putArtifactIndex(env.BUCKET, 'c-newest', 'x', meta('public', at('2026-01-01', '2026-05-02')));
+    await putArtifactIndex(env.BUCKET, 'b-tie', 'x', meta('public', at('2026-02-02', '2026-04-02')));
+    await putArtifactIndex(env.BUCKET, 'd-tie', 'x', meta('public', at('2026-02-01', '2026-04-02')));
+    const html = await (await fetchPath('/')).text();
+    expect([...html.matchAll(/href="\/([^/"]+)\/"/g)].map((m) => m[1])).toEqual(['c-newest', 'b-tie', 'd-tie', 'a-oldest']);
+    expect(html).toContain('2026-05-02');
+    expect(html).not.toContain('2026-01-01');
   });
 
   it('links back to rlew.io in the footer', async () => {
@@ -200,6 +320,7 @@ describe('redirects', () => {
     ['/old-overview/', '/acme/old-overview/'],
     ['/old-overview/x.png', '/acme/old-overview/x.png'],
     ['/old-overview/a/b.css?v=2', '/acme/old-overview/a/b.css?v=2'],
+    ['/%6Fld-overview/x.png', '/acme/old-overview/x.png'],
   ])('308s %s to %s', async (from, to) => {
     const res = await fetchPath(from, { redirect: 'manual' }, { REDIRECTS });
     expect(res.status).toBe(308);
@@ -215,6 +336,12 @@ describe('redirects', () => {
     const res = await fetchPath('/old//evil.example/x', { redirect: 'manual' }, { REDIRECTS: '{"old":"/"}' });
     expect(res.status).toBe(308);
     expect(res.headers.get('Location')).toBe('/evil.example/x');
+  });
+
+  it('does not answer 500 when a target has a newline', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const res = await fetchPath('/old/page', { redirect: 'manual' }, { REDIRECTS: '{"old":"/acme/old/\\n"}' });
+    expect(res.status).toBe(404);
   });
 
   it('wins over a public artifact with the same slug', async () => {
@@ -334,6 +461,12 @@ describe('rewrites', () => {
     expect((await fetchPath('/talk/', {}, { REWRITES: '{"/talk/":"/missing/"}' })).status).toBe(404);
   });
 
+  it('follows a slug redirect at the target, keeping the query', async () => {
+    const res = await fetchPath('/talk/?a=1', { redirect: 'manual' }, { REWRITES: '{"/talk/":"/old/"}', REDIRECTS: '{"old":"/deck/"}' });
+    expect(res.status).toBe(308);
+    expect(res.headers.get('Location')).toBe('/deck/?a=1');
+  });
+
   it('loses to an exact redirect on the same path', async () => {
     const res = await fetchPath('/acme/', { headers, redirect: 'manual' }, { REWRITES, REDIRECTS: '{"/acme/":"/elsewhere/"}' });
     expect(res.status).toBe(308);
@@ -344,6 +477,11 @@ describe('rewrites', () => {
     await putArtifactIndex(env.BUCKET, 'report', '<p>report</p>', gated('acme'));
     const res = await fetchPath('/acme/report/', { headers }, { REWRITES });
     expect(await res.text()).toBe('<p>report</p>');
+  });
+
+  it('ignores a target that reaches a secured page through dot segments', async () => {
+    await putArtifactIndex(env.BUCKET, 'plan', '<p>plan</p>', meta('secured', { pwhash: await hashPassword(PASSWORD, 1) }));
+    expect((await fetchPath('/talk/', {}, { REWRITES: '{"/talk/":"/a/../_/plan/"}' })).status).toBe(404);
   });
 
   it('does not chain', async () => {
@@ -357,11 +495,12 @@ describe('config parsing', () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       // Values no other test uses, so nothing has cached them yet.
-      const overrides = { IP_GATES: '{"acme":["once"]}', REDIRECTS: '{"/once//":"/x/"}' };
+      const overrides = { IP_GATES: '{"acme":["once"]}', REDIRECTS: '{"/once//":"/x/"}', REWRITES: '{"/once//":"/x/"}' };
       for (let i = 0; i < 3; i++) await fetchPath('/deck/', {}, overrides);
       const messages = log.mock.calls.map((call) => String(call[0]));
       expect(messages.filter((m) => m.startsWith('IP_GATES'))).toHaveLength(1);
       expect(messages.filter((m) => m.startsWith('REDIRECTS'))).toHaveLength(1);
+      expect(messages.filter((m) => m.startsWith('REWRITES'))).toHaveLength(1);
     } finally {
       log.mockRestore();
     }
@@ -371,6 +510,15 @@ describe('config parsing', () => {
     await putArtifactIndex(env.BUCKET, 'deck', '<p>deck</p>', meta('public'));
     const redirects = { REDIRECTS: '{"/deck/":"https://share.test/deck/","deck":"https://share.test/deck/"}' };
     expect((await fetchPath('/deck/', { redirect: 'manual' }, redirects)).status).toBe(200);
+  });
+
+  it('skips a full-URL slug target inside the slug only on that host', async () => {
+    await putArtifactIndex(env.BUCKET, 'deck', '<p>deck</p>', meta('public'));
+    const target = (host: string) => ({ REDIRECTS: JSON.stringify({ deck: `https://${host}/deck/new/` }) });
+    expect((await fetchPath('/deck/', { redirect: 'manual' }, target('share.test'))).status).toBe(200);
+    expect((await fetchPath('/deck/x', { redirect: 'manual' }, target('other.test'))).headers.get('Location')).toBe(
+      'https://other.test/deck/new/x',
+    );
   });
 });
 
@@ -427,19 +575,25 @@ describe('gated artifacts', () => {
     expect((await fetchPath('/acme/report/x.png', { headers: exampleIp })).status).toBe(403);
   });
 
+  it.each(['/acme/report', '/acme/report/missing.js'])('denies %s just as it denies a page', async (path) => {
+    const res = await fetchPath(path, { headers: { 'CF-Connecting-IP': '203.0.113.5' }, redirect: 'manual' });
+    expect(res.status).toBe(403);
+  });
+
   it('denies a request with no CF-Connecting-IP', async () => {
     expect((await fetchPath('/acme/report/')).status).toBe(403);
     expect((await fetchPath('/acme/report/x.png')).status).toBe(403);
     expect((await fetchPath('/example/report/')).status).toBe(403);
   });
 
-  it('ignores X-Forwarded-For', async () => {
+  it('ignores X-Forwarded-For and X-Real-IP', async () => {
     const spoofed = await fetchPath('/acme/report/', {
       headers: { 'CF-Connecting-IP': '203.0.113.5', 'X-Forwarded-For': '192.0.2.10' },
     });
     expect(spoofed.status).toBe(403);
-    const onlyXff = await fetchPath('/acme/report/', { headers: { 'X-Forwarded-For': '192.0.2.10' } });
-    expect(onlyXff.status).toBe(403);
+    for (const name of ['X-Forwarded-For', 'X-Real-IP']) {
+      expect((await fetchPath('/acme/report/', { headers: { [name]: '192.0.2.10' } })).status, name).toBe(403);
+    }
     const otherGate = await fetchPath('/example/report/', {
       headers: { 'CF-Connecting-IP': '192.0.2.10', 'X-Forwarded-For': '198.51.100.20' },
     });
@@ -515,6 +669,8 @@ describe('secured artifacts', () => {
     expect(res.status).toBe(401);
     const html = await res.text();
     expect(html).toContain('<form method="post"');
+    expect(html).toContain('name="password"');
+    expect(html).toContain('type="password"');
     expect(html).not.toContain('secret');
     expect(html).not.toContain(pwhash);
     expect(html).not.toContain('pbkdf2');
@@ -523,7 +679,10 @@ describe('secured artifacts', () => {
 
   it('shows the login form without a cookie', async () => {
     await expectLoginForm(await fetchPath('/_/deck/'));
-    await expectLoginForm(await fetchPath('/_/deck/app.js'));
+    // The form posts back to the URL as requested.
+    expect(await expectLoginForm(await fetchPath('/_/deck/app.js?v=1&w=2'))).toContain('action="/_/deck/app.js?v=1&amp;w=2"');
+    // Whether a file exists is not revealed.
+    await expectLoginForm(await fetchPath('/_/deck/missing.js'));
   });
 
   it('shows the login form for a bad cookie', async () => {
@@ -563,6 +722,13 @@ describe('secured artifacts', () => {
     expect(page.headers.get('X-Robots-Tag')).toBe('noindex');
     const asset = await fetchPath('/_/deck/app.js', { headers: { Cookie: cookie } });
     expect(await asset.text()).toBe('secret js');
+  });
+
+  it('returns a login at the bare slug to the page', async () => {
+    const res = await login('deck', PASSWORD, '/_/deck?v=1');
+    expect(res.status).toBe(303);
+    expect(res.headers.get('Location')).toBe('/_/deck/?v=1');
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
   });
 
   it('accepts a valid cookie alongside a junk one of the same name', async () => {
@@ -618,6 +784,7 @@ describe('secured artifacts', () => {
   it('refuses to serve when COOKIE_SECRET is unset', async () => {
     const res = await fetchPath('/_/deck/', {}, { COOKIE_SECRET: '' });
     expect(res.status).toBe(500);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
     expect(await res.text()).not.toContain('secret deck');
   });
 });
@@ -628,23 +795,10 @@ describe('login rate limit', () => {
     await putArtifactIndex(env.BUCKET, 'other', '<p>other deck</p>', meta('secured', { pwhash: await hashPassword('other', 1) }));
   });
 
-  const limiterFor = (key: string) => env.LOGIN_LIMIT!.getByName(key);
-
-  /** The count in a client key's current window, or undefined if it holds none. */
-  function countFor(key: string): Promise<number | undefined> {
-    return runInDurableObject(limiterFor(key), (_limiter: LoginLimiter, state) => state.storage.kv.get<{ count: number }>('window')?.count);
-  }
-
-  /** Sets a client key's window, opened `ageMs` ago. */
-  function setWindow(key: string, count: number, ageMs = 0): Promise<void> {
-    return runInDurableObject(limiterFor(key), (_limiter: LoginLimiter, state) => {
-      state.storage.kv.put('window', { start: Date.now() - ageMs, count });
-    });
-  }
-
   async function expectLimited(res: Response): Promise<void> {
     expect(res.status).toBe(429);
     expect(res.headers.get('Set-Cookie')).toBeNull();
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
     const html = await res.text();
     expect(html).toContain('<form method="post"');
     expect(html).toContain('Too many attempts');
@@ -673,9 +827,16 @@ describe('login rate limit', () => {
     expect((await login('deck', PASSWORD, undefined, '198.18.0.2')).status).toBe(303);
   });
 
-  it('keys on CF-Connecting-IP', async () => {
-    expect((await login('deck', 'wrong', undefined, '192.0.2.7')).status).toBe(401);
-    expect(await countFor('192.0.2.7')).toBe(1);
+  it('keys on CF-Connecting-IP, whatever the client says in other headers', async () => {
+    const wrong = () => new URLSearchParams({ password: 'wrong' });
+    for (const claimed of ['198.18.0.4', '198.18.0.5']) {
+      const headers = { 'CF-Connecting-IP': '192.0.2.7', 'X-Forwarded-For': claimed, 'X-Real-IP': claimed };
+      expect((await postLogin('/_/deck/', wrong(), headers)).status).toBe(401);
+    }
+    expect(await countFor('192.0.2.7')).toBe(2);
+    // Clients with no usable address share one count rather than going uncounted.
+    for (const ip of ['', 'garbage']) await postLogin('/_/deck/', wrong(), { 'CF-Connecting-IP': ip });
+    expect(await countFor('unknown')).toBe(2);
   });
 
   it('counts an IPv6 client by its /64, so it cannot rotate addresses', async () => {
@@ -706,6 +867,27 @@ describe('login rate limit', () => {
     expect(await countFor('192.0.2.11')).toBe(1);
   });
 
+  it('ends the window, and sets the alarm, exactly a minute after the first attempt', async () => {
+    // In the future, so the alarm does not run during the test.
+    const start = Date.now() + 3_600_000;
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      await runInDurableObject(limiterFor('192.0.2.15'), async (limiter: LoginLimiter, state) => {
+        const attemptAt = (ms: number) => {
+          clock.mockReturnValue(start + ms);
+          return limiter.attempt();
+        };
+        for (let i = 0; i < 10; i++) expect(await attemptAt(i * 5_000)).toEqual({ allowed: true });
+        expect(await state.storage.getAlarm()).toBe(start + 60_000);
+        expect(await attemptAt(50_000)).toEqual({ allowed: false, retryAfter: 10 });
+        expect(await attemptAt(59_999)).toEqual({ allowed: false, retryAfter: 1 });
+        expect(await attemptAt(60_000)).toEqual({ allowed: true });
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('keeps a live window when its alarm runs early, and deletes it once it has ended', async () => {
     expect((await login('deck', 'wrong', undefined, '192.0.2.12')).status).toBe(401);
     const stub = limiterFor('192.0.2.12');
@@ -729,6 +911,97 @@ describe('login rate limit', () => {
     expect(res.status).toBe(500);
     expect(res.headers.get('Set-Cookie')).toBeNull();
     expect(await res.text()).not.toContain('secret deck');
+  });
+});
+
+describe('login body limit', () => {
+  // An oversized body: a login with the right password, then 10 MB of padding.
+  const START = new TextEncoder().encode(`${new URLSearchParams({ password: PASSWORD })}&pad=`);
+  const PADDING = new TextEncoder().encode('a'.repeat(64 * 1024));
+  const PADDING_CHUNKS = 160;
+  const SIZE = START.length + PADDING_CHUNKS * PADDING.length;
+
+  beforeEach(async () => {
+    await putArtifactIndex(env.BUCKET, 'deck', '<p>secret deck</p>', meta('secured', { pwhash: await hashPassword(PASSWORD, 1) }));
+  });
+
+  /** Posts the oversized body. `chunks` is how much of it had been read by the time of the answer. */
+  async function oversized(headers: Record<string, string> = {}, slug = 'deck', overrides: Partial<Env> = {}) {
+    let chunks = 0;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(chunks === 0 ? START : PADDING);
+          if (++chunks > PADDING_CHUNKS) controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const res = await postLogin(`/_/${slug}/`, body, headers, overrides);
+    return { res, chunks };
+  }
+
+  it.each([
+    ['with Content-Length', { 'Content-Length': String(SIZE) }, 0],
+    ['chunked', {}, 8],
+    ['with a small Content-Length beside Transfer-Encoding', { 'Content-Length': '10', 'Transfer-Encoding': 'chunked' }, 8],
+  ])('refuses an oversized body %s, without reading it all or checking the password', async (_kind, headers, mostChunks) => {
+    const derive = vi.spyOn(crypto.subtle, 'deriveBits');
+    try {
+      const { res, chunks } = await oversized(headers);
+      expect(res.status).toBe(413);
+      expect(res.headers.get('Set-Cookie')).toBeNull();
+      expect(res.headers.get('X-Robots-Tag')).toBe('noindex');
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      const html = await res.text();
+      expect(html).toContain('<form method="post"');
+      expect(html).toContain('too long');
+      expect(chunks).toBeLessThanOrEqual(mostChunks);
+      expect(derive).not.toHaveBeenCalled();
+    } finally {
+      derive.mockRestore();
+    }
+  });
+
+  it('counts an oversized attempt, and answers 429 to one over the rate limit', async () => {
+    const ip = '192.0.2.14';
+    expect((await oversized({ 'CF-Connecting-IP': ip })).res.status).toBe(413);
+    expect(await countFor(ip)).toBe(1);
+    await setWindow(ip, 10);
+    const { res, chunks } = await oversized({ 'CF-Connecting-IP': ip });
+    expect(res.status).toBe(429);
+    expect(chunks).toBe(0);
+  });
+
+  it('accepts the longest password an upload can set', async () => {
+    // Fills 128 KiB of request headers. Each "%" is three bytes in the form.
+    const longest = '%'.repeat(128 * 1024);
+    await putArtifactIndex(env.BUCKET, 'deck', '<p>secret deck</p>', meta('secured', { pwhash: await hashPassword(longest, 1) }));
+    const form = new URLSearchParams({ password: longest }).toString();
+    const kinds: Record<string, string>[] = [{ 'Content-Length': String(form.length) }, { 'Transfer-Encoding': 'chunked' }];
+    for (const headers of kinds) {
+      const res = await postLogin('/_/deck/', form, headers);
+      expect(res.status).toBe(303);
+      expect(cookieFrom(res)).toMatch(/^share_auth=/);
+    }
+  });
+
+  it.each([
+    ['an unknown slug', 'nope', {}, 404],
+    ['an invalid slug', 'Not-A-Slug', {}, 404],
+    ['a missing COOKIE_SECRET', 'deck', { COOKIE_SECRET: '' }, 500],
+    ['a missing LOGIN_LIMIT', 'deck', { LOGIN_LIMIT: undefined }, 500],
+  ])('answers %s as before, without reading the body', async (_case, slug, overrides, status) => {
+    const { res, chunks } = await oversized({}, slug, overrides);
+    expect(res.status).toBe(status);
+    expect(res.headers.get('Set-Cookie')).toBeNull();
+    expect(chunks).toBe(0);
+  });
+
+  it('treats a body it cannot parse as a wrong password', async () => {
+    const res = await postLogin('/_/deck/', 'not multipart', { 'Content-Type': 'multipart/form-data; boundary=x' });
+    expect(res.status).toBe(401);
+    expect(await res.text()).toContain('Wrong password.');
   });
 });
 
@@ -756,6 +1029,7 @@ describe('analytics snippet', () => {
   it('is not injected into non-HTML responses', async () => {
     const res = await fetchPath('/deck/app.js', {}, { ANALYTICS_SNIPPET: SNIPPET });
     expect(await res.text()).toBe('console.log("</head>")');
+    expect(res.headers.get('ETag')).not.toMatch(/^W\//);
   });
 
   it('leaves HTML unchanged when unset or empty', async () => {
@@ -773,13 +1047,19 @@ describe('analytics snippet', () => {
     const res = await fetchPath('/deck/', { headers: { 'If-None-Match': etag } }, { ANALYTICS_SNIPPET: SNIPPET });
     expect(res.status).toBe(304);
     expect(res.headers.get('ETag')).toBe(etag);
-    // A new snippet must not be hidden behind a 304 for the old one.
-    const changed = await fetchPath('/deck/', { headers: { 'If-None-Match': etag } }, { ANALYTICS_SNIPPET: '<script>2</script>' });
+    // A new snippet must not be hidden behind a 304 for the old one, even one of the same length.
+    const newSnippet = SNIPPET.replace('analytics', 'scitylana');
+    const changed = await fetchPath('/deck/', { headers: { 'If-None-Match': etag } }, { ANALYTICS_SNIPPET: newSnippet });
     expect(changed.status).toBe(200);
-    expect(await changed.text()).toContain('<script>2</script></head>');
+    expect(await changed.text()).toContain(`${newSnippet}</head>`);
     const removed = await fetchPath('/deck/', { headers: { 'If-None-Match': etag } }, { ANALYTICS_SNIPPET: '' });
     expect(removed.status).toBe(200);
     await removed.body?.cancel();
+    // Nor must a new version of the page.
+    await putArtifactIndex(env.BUCKET, 'deck', '<html><head></head><body>v2</body></html>', meta('public'));
+    const replaced = await fetchPath('/deck/', { headers: { 'If-None-Match': etag } }, { ANALYTICS_SNIPPET: SNIPPET });
+    expect(replaced.status).toBe(200);
+    expect(await replaced.text()).toContain('v2');
   });
 });
 

@@ -1,5 +1,5 @@
 /**
- * Caches a parser of a config secret per isolate, keyed on the raw text.
+ * Caches a parser of a config value per isolate, keyed on the raw text.
  * Keying on the text keeps it right when the value changes between deploys
  * (and in tests, which pass different values per request). Parsing, and any
  * error it logs, happens once per distinct value. The cache is small and

@@ -6,6 +6,7 @@
  */
 import { type Cidr, parseCidr } from './cidr';
 import { validateGateName } from './artifacts';
+import { configEntries } from './config';
 import { memoByText } from './memo';
 
 export interface Gates {
@@ -28,22 +29,12 @@ const NONE: Gates = { names: new Set(), ranges: new Map() };
  * sets ranges to null. Problems are logged.
  */
 export function parseGates(text: string | undefined): Gates {
-  if (!text || text.trim() === '') return NONE;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    console.error('IP_GATES is not valid JSON; no gates are configured');
-    return NONE;
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    console.error('IP_GATES is not a JSON object; no gates are configured');
-    return NONE;
-  }
+  const entries = configEntries('IP_GATES', text, 'no gates are configured');
+  if (!entries) return NONE;
   const names = new Set<string>();
   const ranges = new Map<string, Cidr[]>();
   const errors: string[] = [];
-  for (const [name, value] of Object.entries(parsed)) {
+  for (const [name, value] of entries) {
     const check = validateGateName(name);
     if (!check.ok) {
       errors.push(check.error);
